@@ -1,0 +1,9 @@
+/target
+Cargo.lock
+benchmarks/data/*.csv
+benchmarks/data/*.parquet
+*.log
+.prompts/
+__pycache__/
+*.pyc
+.DS_Store

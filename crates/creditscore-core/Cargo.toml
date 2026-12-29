@@ -1,0 +1,10 @@
+[package]
+name = "creditscore-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "Pure base Rust credit risk scorecard engine: exact DP monotonic WoE/IV binning, L2 Newton-CG logistic regression with PDO scaling, O(N log N) AUROC/Gini/KS/HL/PSI, and Basel binomial/Vasicek PD backtesting."
+
+[dependencies]
