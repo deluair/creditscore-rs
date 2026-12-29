@@ -25,6 +25,10 @@ creditscore-rs/
 ├── crates/
 │   ├── creditscore-core/   # Pure-std library (0 external dependencies; 12 modules, 53 tests)
 │   └── creditscore-cli/    # Zero-dependency CLI binary `creditscore` (6 integration tests)
+├── wrappers/
+│   ├── python/creditscore_py.py  # Zero-extra-crate Python + NumPy wrapper with doctests
+│   ├── r/creditscore.R           # Zero-extra-crate R wrapper (data.table::fwrite + base JSON)
+│   └── stata/creditscore.ado     # Zero-dependency Stata .ado command (e()/r() + Mata parser)
 ├── docs/
 │   ├── MATH_SPEC.md        # Complete mathematical specification & complexity proofs
 │   ├── DATA_PROVENANCE.md  # US SBA 7(a) aggregate calibration moments & dataset manifest
@@ -277,6 +281,76 @@ fn main() -> creditscore_core::Result<()> {
     );
     Ok(())
 }
+```
+
+---
+
+## Foreign Language Wrappers (Python, R & Stata)
+
+All three wrappers invoke the compiled pure-Rust binary (`cargo build --release` $\to$ `creditscore`, from crate `creditscore-cli`) with **zero extra Rust crates** and zero FFI/PyO3/extendr build chains. Each wrapper auto-discovers the binary via explicit argument, `CREDITSCORE_BIN`, `$CARGO_TARGET_DIR/{release,debug}/creditscore`, repo-local `target/{release,debug}/creditscore`, or `PATH`.
+
+### Python ([`wrappers/python/creditscore_py.py`](wrappers/python/creditscore_py.py))
+
+Requires only the Python standard library and `numpy` (optional `pandas.DataFrame` inputs are accepted automatically). Automatically marshals `X`/`y` via temporary CSV/JSON, returns NumPy arrays (`coefficients`, `params`, `std_errors`, `z_stats`, `p_values`, `feature_iv`, `cutpoints`, backtest grade arrays), and provides vectorized `.transform_woe()`, `.score()`, and `.predict_pd()`.
+
+```python
+import sys
+sys.path.insert(0, "wrappers/python")
+import numpy as np
+from creditscore_py import estimate, estimate_csv
+
+# Fit from NumPy arrays or a pandas DataFrame (NaN values are binned automatically)
+fit = estimate(
+    X, y,
+    feature_names=["fico_score", "dti_ratio", "ltv_ratio"],
+    l2_lambda=1.0,
+    bootstrap_reps=200,
+)
+print(fit.summary())
+pds = fit.predict_pd(X_test)      # NumPy float64 calibrated PDs
+scores = fit.score(X_test)        # NumPy float64 exact PDO scores
+
+# Or score a large CSV directly with zero Python serialization overhead
+fit_csv = estimate_csv("benchmarks/data/parity.csv", target="default")
+```
+
+Run the bundled doctests or standalone example:
+
+```bash
+python3 wrappers/python/creditscore_py.py --doctest
+python3 wrappers/python/creditscore_py.py
+```
+
+### R ([`wrappers/r/creditscore.R`](wrappers/r/creditscore.R))
+
+Uses `data.table::fwrite` for lossless CSV marshaling (with automatic `utils::write.csv` fallback) and a built-in zero-dependency base-R JSON parser (no `jsonlite` required). Returns a tidy S3 `"creditscore_fit"` list containing `summary`, `coefficients`, `bins`, `hosmer_lemeshow`, `backtest`, and `bootstrap` `data.frame`s, plus `print()` and vectorized `predict(..., type = "pd" | "score" | "rounded_score" | "woe")`.
+
+```r
+source("wrappers/r/creditscore.R")
+
+# Formula interface or data.frame/CSV interface
+fit <- creditscore(default ~ fico_score + dti_ratio + ltv_ratio,
+                   data = loans_df, lambda = 1.0, bootstrap_reps = 200)
+print(fit)
+fit$coefficients      # tidy data.frame of WoE logistic betas, SEs, z, p, IV, bins
+fit$bins              # tidy WoE & PDO scorecard table per feature
+fit$backtest          # tidy Basel binomial & Vasicek grade backtest table
+pds <- predict(fit, newdata = loans_df, type = "pd")
+```
+
+### Stata ([`wrappers/stata/creditscore.ado`](wrappers/stata/creditscore.ado))
+
+Pure Stata + built-in Mata `.ado` command (zero SSC packages). Exports the estimation sample to a temporary CSV (`export delimited`, preserving Stata missing values `.` for Rust's dedicated missing bin), invokes `creditscore` via `shell`, parses JSON in native Mata, posts full estimation results to `e()` (including `e(b)`, `e(se)`, `e(z)`, `e(p_val)`, `e(iv)`, `e(n_bins)`, `e(hl_table)`, `e(backtest)`, `e(auroc)`, `e(gini)`, `e(ks)`, `e(hl_chi2)`, `e(brier)`, `e(psi)`, `e(ll)`, `e(r2_p)`, `e(total_iv)`, and bootstrap CIs) plus headline scalars and `r(table)` in `r()`, and optionally generates exact PDO scores (`genscore()`) and calibrated PDs (`genpd()`).
+
+```stata
+adopath ++ "wrappers/stata"
+
+creditscore default fico_score dti_ratio ltv_ratio, ///
+    lambda(1.0) maxbins(6) bootstrap(200) genscore(pdo_score) genpd(pd_hat)
+
+display "AUROC = " e(auroc) " | Gini = " e(gini) " | KS = " e(ks) " | Total IV = " r(total_iv)
+matrix list e(b)
+matrix list e(backtest)
 ```
 
 ---
