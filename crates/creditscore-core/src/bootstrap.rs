@@ -7,14 +7,15 @@
 //!
 //! Reference: `docs/MATH_SPEC.md` §6; Efron & Tibshirani (1993); Hyndman & Fan (1996).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use crate::binning::locate_cutpoint;
 use crate::error::{CreditscoreError, Result};
 use crate::linalg::{kahan_sum, neumaier_add, WelfordAccumulator};
 use crate::metrics::{
-    auroc_gini, brier_score, hosmer_lemeshow, kolmogorov_smirnov, psi_from_scores, HlGrouping,
-    HlSampleMode, PsiZeroHandling, ScoreOrientation,
+    auroc_gini, brier_score, hosmer_lemeshow, kolmogorov_smirnov, psi_from_scores,
+    validate_predictions, HlGrouping, HlSampleMode, PsiZeroHandling, ScoreOrientation,
 };
 use crate::rng::Xoshiro256PlusPlus;
 use crate::special::{norm_cdf, norm_ppf};
@@ -206,12 +207,20 @@ struct IndexedBootstrapData {
     psi_n_expected: usize,
     /// Precomputed `FixedIntervals` HL bin index for each unique block (empty unless `FixedIntervals`).
     block_hl_fixed: Vec<usize>,
+    /// Sorted probability values for goods (used by cache-compact direct stratified fast path).
+    good_p_sorted: Vec<f64>,
+    /// Sorted probability values for bads (used by cache-compact direct stratified fast path).
+    bad_p_sorted: Vec<f64>,
+    /// Class flag in ascending probability order (populated only when all `n` probabilities are unique).
+    is_bad_unique: Vec<u8>,
 }
 
 /// Per-thread reusable workspace for zero-allocation bootstrap & jackknife evaluation.
 struct BootstrapWorkspace {
     m0: Vec<u32>,
     m1: Vec<u32>,
+    g_cnt_u8: Vec<u8>,
+    b_cnt_u8: Vec<u8>,
     act_psi_counts: Vec<usize>,
     psi_exp_shares: Vec<f64>,
     psi_act_shares: Vec<f64>,
@@ -224,10 +233,19 @@ struct BootstrapWorkspace {
 }
 
 impl BootstrapWorkspace {
-    fn new(n_blocks: usize, n_psi_bins: usize, n_hl_groups: usize) -> Self {
+    fn new(
+        n_blocks: usize,
+        n_psi_bins: usize,
+        n_hl_groups: usize,
+        direct_ng: usize,
+        direct_nb: usize,
+    ) -> Self {
+        let block_len = if direct_ng > 0 { 0 } else { n_blocks };
         Self {
-            m0: vec![0u32; n_blocks],
-            m1: vec![0u32; n_blocks],
+            m0: vec![0u32; block_len],
+            m1: vec![0u32; block_len],
+            g_cnt_u8: vec![0u8; direct_ng],
+            b_cnt_u8: vec![0u8; direct_nb],
             act_psi_counts: vec![0usize; n_psi_bins],
             psi_exp_shares: vec![0.0_f64; n_psi_bins],
             psi_act_shares: vec![0.0_f64; n_psi_bins],
@@ -238,6 +256,365 @@ impl BootstrapWorkspace {
             hl_eg_s: vec![0.0_f64; n_hl_groups],
             hl_eg_c: vec![0.0_f64; n_hl_groups],
         }
+    }
+
+    fn ensure_block_bufs(&mut self, n_blocks: usize) {
+        if self.m0.len() != n_blocks {
+            self.m0.resize(n_blocks, 0);
+            self.m1.resize(n_blocks, 0);
+        }
+    }
+}
+
+/// Zero-tie fast-path single-pass stratified bootstrap evaluation over `unique_p` and
+/// `is_bad_unique`, eliminating float merge comparisons and replacing per-row Neumaier
+/// branches with per-decile Neumaier folding (25,000x fewer branches).
+fn evaluate_direct_unique_eq_hl(
+    unique_p: &[f64],
+    is_bad_unique: &[u8],
+    g_cnt: &[u8],
+    b_cnt: &[u8],
+    config: &BootstrapConfig,
+) -> SampleMetrics {
+    let n = unique_p.len();
+    let ng = g_cnt.len();
+    let nb = b_cnt.len();
+    let ng_f = ng as f64;
+    let nb_f = nb as f64;
+    let inv_ng = 1.0 / ng_f;
+    let inv_nb = 1.0 / nb_f;
+    let g_req = config.hl_groups;
+
+    let mut c0: u128 = 0;
+    let mut concordant_twice: u128 = 0;
+    let mut cum0 = 0usize;
+    let mut cum1 = 0usize;
+    let mut best_ks = 0.0_f64;
+    let mut brier_s = 0.0_f64;
+    let mut brier_c = 0.0_f64;
+    let mut dec_brier = 0.0_f64;
+
+    let mut chi2_s = 0.0_f64;
+    let mut chi2_c = 0.0_f64;
+    let mut g_eff = 0usize;
+    let mut hl_valid = g_req > 0 && n > 0;
+    let mut cur_g = 0usize;
+    let mut cur_group_n = 0usize;
+    let mut g_need = 0usize;
+    if hl_valid {
+        while cur_g < g_req {
+            let gn = (((cur_g + 1) * n) / g_req) - ((cur_g * n) / g_req);
+            if gn > 0 {
+                cur_group_n = gn;
+                g_need = gn;
+                break;
+            }
+            cur_g += 1;
+        }
+    }
+    let mut dec_obs_bads = 0.0_f64;
+    let mut dec_eb = 0.0_f64;
+    let mut dec_eg = 0.0_f64;
+
+    let mut gi = 0usize;
+    let mut bi = 0usize;
+    for (&p_val, &is_bad) in unique_p.iter().zip(is_bad_unique.iter()) {
+        let cnt = if is_bad == 0 {
+            let c = g_cnt[gi] as usize;
+            gi += 1;
+            if c == 0 {
+                continue;
+            }
+            c0 += c as u128;
+            cum0 += c;
+            dec_brier += (c as f64) * (p_val * p_val);
+            c
+        } else {
+            let c = b_cnt[bi] as usize;
+            bi += 1;
+            if c == 0 {
+                continue;
+            }
+            concordant_twice += (c as u128) * (2 * c0);
+            cum1 += c;
+            let q = 1.0 - p_val;
+            dec_brier += (c as f64) * (q * q);
+            c
+        };
+
+        let diff = ((cum0 as f64) * inv_ng - (cum1 as f64) * inv_nb).abs();
+        if diff > best_ks {
+            best_ks = diff;
+        }
+
+        if hl_valid {
+            if cnt < g_need {
+                let cf = cnt as f64;
+                if is_bad != 0 {
+                    dec_obs_bads += cf;
+                }
+                dec_eb += cf * p_val;
+                dec_eg += cf * (1.0 - p_val);
+                g_need -= cnt;
+            } else {
+                // Rare decile boundary (~10 times per 250,000 rows).
+                let mut blk_rem = cnt;
+                let q_val = 1.0 - p_val;
+                while blk_rem > 0 && cur_g < g_req {
+                    let take = blk_rem.min(g_need);
+                    let tf = take as f64;
+                    if is_bad != 0 {
+                        dec_obs_bads += tf;
+                    }
+                    dec_eb += tf * p_val;
+                    dec_eg += tf * q_val;
+                    blk_rem -= take;
+                    g_need -= take;
+
+                    if g_need == 0 {
+                        if dec_eb <= 0.0 || dec_eg <= 0.0 {
+                            hl_valid = false;
+                            break;
+                        }
+                        let obs_goods = (cur_group_n as f64) - dec_obs_bads;
+                        let db = dec_obs_bads - dec_eb;
+                        let dg = obs_goods - dec_eg;
+                        neumaier_add(
+                            &mut chi2_s,
+                            &mut chi2_c,
+                            (db * db) / dec_eb + (dg * dg) / dec_eg,
+                        );
+                        neumaier_add(&mut brier_s, &mut brier_c, dec_brier);
+                        dec_brier = 0.0;
+                        g_eff += 1;
+
+                        cur_g += 1;
+                        while cur_g < g_req {
+                            let gn = (((cur_g + 1) * n) / g_req) - ((cur_g * n) / g_req);
+                            if gn > 0 {
+                                cur_group_n = gn;
+                                g_need = gn;
+                                break;
+                            }
+                            cur_g += 1;
+                        }
+                        dec_obs_bads = 0.0;
+                        dec_eb = 0.0;
+                        dec_eg = 0.0;
+                    }
+                }
+            }
+        }
+    }
+    if dec_brier != 0.0 {
+        neumaier_add(&mut brier_s, &mut brier_c, dec_brier);
+    }
+
+    let denom: u128 = (nb as u128) * (ng as u128);
+    let auroc = (concordant_twice as f64) / ((2u128 * denom) as f64);
+    let gini_num: i128 = (concordant_twice as i128) - (denom as i128);
+    let gini = (gini_num as f64) / (denom as f64);
+    let brier = (brier_s + brier_c) / (n as f64);
+    let obs_dr = nb_f / (n as f64);
+    let hl_chi2 = if !hl_valid {
+        None
+    } else {
+        match config.hl_sample_mode {
+            HlSampleMode::InSample if g_eff < 3 => None,
+            HlSampleMode::OutOfSample if g_eff < 1 => None,
+            _ => Some(chi2_s + chi2_c),
+        }
+    };
+
+    SampleMetrics {
+        auroc,
+        gini,
+        ks: best_ks,
+        brier,
+        hl_chi2,
+        obs_dr,
+        psi: None,
+    }
+}
+
+/// Fused single-pass stratified bootstrap evaluation directly over sorted `good_p_sorted` /
+/// `bad_p_sorted` and L1/L2-compact `u8` count arrays (`AUROC + Gini + KS + Brier + HL EqualCount`).
+/// Exact tie handling matches `evaluate_from_block_counts` identically.
+fn evaluate_direct_stratified_eq_hl(
+    good_p: &[f64],
+    bad_p: &[f64],
+    g_cnt: &[u8],
+    b_cnt: &[u8],
+    config: &BootstrapConfig,
+) -> SampleMetrics {
+    let ng = good_p.len();
+    let nb = bad_p.len();
+    let n_total = ng + nb;
+    let ng_f = ng as f64;
+    let nb_f = nb as f64;
+    let inv_ng = 1.0 / ng_f;
+    let inv_nb = 1.0 / nb_f;
+    let g_req = config.hl_groups;
+
+    let mut c0: u128 = 0;
+    let mut concordant_twice: u128 = 0;
+    let mut cum0 = 0usize;
+    let mut cum1 = 0usize;
+    let mut best_ks = 0.0_f64;
+    let mut brier_s = 0.0_f64;
+    let mut brier_c = 0.0_f64;
+
+    // EqualCount HL state fused into the single merge-scan pass.
+    let mut chi2_s = 0.0_f64;
+    let mut chi2_c = 0.0_f64;
+    let mut g_eff = 0usize;
+    let mut hl_valid = g_req > 0 && n_total > 0;
+    let mut cur_g = 0usize;
+    let mut cur_group_n = 0usize;
+    let mut g_need = 0usize;
+    if hl_valid {
+        while cur_g < g_req {
+            let gn = (((cur_g + 1) * n_total) / g_req) - ((cur_g * n_total) / g_req);
+            if gn > 0 {
+                cur_group_n = gn;
+                g_need = gn;
+                break;
+            }
+            cur_g += 1;
+        }
+    }
+    let mut obs_bads_s = 0.0_f64;
+    let mut obs_bads_c = 0.0_f64;
+    let mut eb_s = 0.0_f64;
+    let mut eb_c = 0.0_f64;
+    let mut eg_s = 0.0_f64;
+    let mut eg_c = 0.0_f64;
+
+    let mut gi = 0usize;
+    let mut bi = 0usize;
+    while gi < ng || bi < nb {
+        let p_val = if gi < ng && bi < nb {
+            let gp = good_p[gi];
+            let bp = bad_p[bi];
+            if gp <= bp {
+                gp
+            } else {
+                bp
+            }
+        } else if gi < ng {
+            good_p[gi]
+        } else {
+            bad_p[bi]
+        };
+
+        let mut m0_u = 0usize;
+        while gi < ng && good_p[gi] == p_val {
+            m0_u += g_cnt[gi] as usize;
+            gi += 1;
+        }
+        let mut m1_u = 0usize;
+        while bi < nb && bad_p[bi] == p_val {
+            m1_u += b_cnt[bi] as usize;
+            bi += 1;
+        }
+        let blk_tot = m0_u + m1_u;
+        if blk_tot == 0 {
+            continue;
+        }
+
+        let m0_128 = m0_u as u128;
+        let m1_128 = m1_u as u128;
+        if m1_128 > 0 {
+            concordant_twice += m1_128 * (2 * c0 + m0_128);
+        }
+        c0 += m0_128;
+
+        cum0 += m0_u;
+        cum1 += m1_u;
+        let diff = ((cum0 as f64) * inv_ng - (cum1 as f64) * inv_nb).abs();
+        if diff > best_ks {
+            best_ks = diff;
+        }
+
+        let q_val = 1.0 - p_val;
+        let sq = (m0_u as f64) * (p_val * p_val) + (m1_u as f64) * (q_val * q_val);
+        neumaier_add(&mut brier_s, &mut brier_c, sq);
+
+        if hl_valid {
+            let mut blk_rem = blk_tot;
+            while blk_rem > 0 && cur_g < g_req {
+                let take = blk_rem.min(g_need);
+                let take_bads = if take == blk_tot {
+                    m1_u as f64
+                } else {
+                    (take as f64) * ((m1_u as f64) / (blk_tot as f64))
+                };
+                let tf = take as f64;
+                neumaier_add(&mut obs_bads_s, &mut obs_bads_c, take_bads);
+                neumaier_add(&mut eb_s, &mut eb_c, tf * p_val);
+                neumaier_add(&mut eg_s, &mut eg_c, tf * q_val);
+                blk_rem -= take;
+                g_need -= take;
+
+                if g_need == 0 {
+                    let eb = eb_s + eb_c;
+                    let eg = eg_s + eg_c;
+                    if eb <= 0.0 || eg <= 0.0 {
+                        hl_valid = false;
+                        break;
+                    }
+                    let obs_bads = obs_bads_s + obs_bads_c;
+                    let obs_goods = (cur_group_n as f64) - obs_bads;
+                    let db = obs_bads - eb;
+                    let dg = obs_goods - eg;
+                    neumaier_add(&mut chi2_s, &mut chi2_c, (db * db) / eb + (dg * dg) / eg);
+                    g_eff += 1;
+
+                    cur_g += 1;
+                    while cur_g < g_req {
+                        let gn = (((cur_g + 1) * n_total) / g_req) - ((cur_g * n_total) / g_req);
+                        if gn > 0 {
+                            cur_group_n = gn;
+                            g_need = gn;
+                            break;
+                        }
+                        cur_g += 1;
+                    }
+                    obs_bads_s = 0.0;
+                    obs_bads_c = 0.0;
+                    eb_s = 0.0;
+                    eb_c = 0.0;
+                    eg_s = 0.0;
+                    eg_c = 0.0;
+                }
+            }
+        }
+    }
+
+    let denom: u128 = (nb as u128) * (ng as u128);
+    let auroc = (concordant_twice as f64) / ((2u128 * denom) as f64);
+    let gini_num: i128 = (concordant_twice as i128) - (denom as i128);
+    let gini = (gini_num as f64) / (denom as f64);
+    let brier = (brier_s + brier_c) / (n_total as f64);
+    let obs_dr = nb_f / (n_total as f64);
+    let hl_chi2 = if !hl_valid {
+        None
+    } else {
+        match config.hl_sample_mode {
+            HlSampleMode::InSample if g_eff < 3 => None,
+            HlSampleMode::OutOfSample if g_eff < 1 => None,
+            _ => Some(chi2_s + chi2_c),
+        }
+    };
+
+    SampleMetrics {
+        auroc,
+        gini,
+        ks: best_ks,
+        brier,
+        hl_chi2,
+        obs_dr,
+        psi: None,
     }
 }
 
@@ -860,7 +1237,7 @@ fn compute_jackknife(
     let n_psi = indexed.psi_expected_counts.len();
 
     let eval_range = |start: usize, end: usize| -> Vec<Option<SampleMetrics>> {
-        let mut ws = BootstrapWorkspace::new(n_blocks, n_psi, config.hl_groups);
+        let mut ws = BootstrapWorkspace::new(n_blocks, n_psi, config.hl_groups, 0, 0);
         ws.m0.copy_from_slice(&indexed.full_m0);
         ws.m1.copy_from_slice(&indexed.full_m1);
         let mut local = Vec::with_capacity(end - start);
@@ -1059,8 +1436,45 @@ pub fn bootstrap_validation_metrics(
     };
     let psi_cutpoints = psi_cutpoints_owned.as_deref();
 
-    // Full-sample point estimates.
-    let point = evaluate_sample_metrics(probs, y, expected_scores, psi_cutpoints, config)?;
+    // Full-sample point estimates (single radix sort on HigherMeansRiskier path).
+    let point = if config.orientation == ScoreOrientation::HigherMeansRiskier {
+        let val = validate_predictions(
+            probs,
+            y,
+            config.hl_groups,
+            config.hl_grouping,
+            config.hl_sample_mode,
+            config.confidence_level,
+        );
+        if let Ok(v) = val {
+            let psi = match expected_scores {
+                Some(exp) => Some(
+                    psi_from_scores(
+                        exp,
+                        probs,
+                        config.psi_bins,
+                        psi_cutpoints,
+                        config.psi_zero_handling,
+                    )?
+                    .psi,
+                ),
+                None => None,
+            };
+            SampleMetrics {
+                auroc: v.auroc.auroc,
+                gini: v.auroc.gini,
+                ks: v.ks.ks,
+                brier: v.brier.brier_score,
+                hl_chi2: Some(v.hosmer_lemeshow.statistic),
+                obs_dr: (v.auroc.n_bads as f64) / (n as f64),
+                psi,
+            }
+        } else {
+            evaluate_sample_metrics(probs, y, expected_scores, psi_cutpoints, config)?
+        }
+    } else {
+        evaluate_sample_metrics(probs, y, expected_scores, psi_cutpoints, config)?
+    };
     let point_hl = match point.hl_chi2 {
         Some(v) => v,
         None => {
@@ -1082,6 +1496,8 @@ pub fn bootstrap_validation_metrics(
     let mut orig_to_block: Vec<u32> = vec![0u32; n];
     let mut full_m0: Vec<u32> = Vec::new();
     let mut full_m1: Vec<u32> = Vec::new();
+    let mut good_p_sorted: Vec<f64> = Vec::with_capacity(good_idx.len());
+    let mut bad_p_sorted: Vec<f64> = Vec::with_capacity(bad_idx.len());
 
     for &(p_val, orig_u32) in &order {
         let orig = orig_u32 as usize;
@@ -1103,8 +1519,10 @@ pub fn bootstrap_validation_metrics(
         orig_to_block[orig] = blk as u32;
         if y[orig] == 0 {
             full_m0[blk] += 1;
+            good_p_sorted.push(p_val);
         } else {
             full_m1[blk] += 1;
+            bad_p_sorted.push(p_val);
         }
     }
 
@@ -1138,6 +1556,13 @@ pub fn bootstrap_validation_metrics(
         Vec::new()
     };
 
+    let is_all_unique = unique_p.len() == n;
+    let is_bad_unique: Vec<u8> = if is_all_unique {
+        order.iter().map(|&(_, orig)| y[orig as usize]).collect()
+    } else {
+        Vec::new()
+    };
+
     let indexed = IndexedBootstrapData {
         unique_p,
         orig_to_block,
@@ -1149,6 +1574,9 @@ pub fn bootstrap_validation_metrics(
         psi_expected_counts,
         psi_n_expected,
         block_hl_fixed,
+        good_p_sorted,
+        bad_p_sorted,
+        is_bad_unique,
     };
 
     let n_threads = if config.n_threads == 0 {
@@ -1164,83 +1592,290 @@ pub fn bootstrap_validation_metrics(
     let n_blocks = indexed.unique_p.len();
     let n_psi_bins = indexed.psi_expected_counts.len();
     let indexed_ref = &indexed;
+    let use_direct = config.strategy == BootstrapStrategy::Stratified
+        && config.orientation == ScoreOrientation::HigherMeansRiskier
+        && config.hl_grouping == HlGrouping::EqualCount
+        && n_psi_bins == 0
+        && n_blocks.saturating_mul(4) >= n;
+    let direct_ng = if use_direct {
+        indexed.good_p_sorted.len()
+    } else {
+        0
+    };
+    let direct_nb = if use_direct {
+        indexed.bad_p_sorted.len()
+    } else {
+        0
+    };
 
-    let run_range = |start: usize, end: usize| -> Result<Vec<Option<SampleMetrics>>> {
-        let mut ws = BootstrapWorkspace::new(n_blocks, n_psi_bins, config.hl_groups);
-        let mut local = Vec::with_capacity(end - start);
+    let run_one_replicate = |r: usize,
+                             ws: &mut BootstrapWorkspace|
+     -> Result<Option<SampleMetrics>> {
+        let mut rng = Xoshiro256PlusPlus::derive_stream(config.seed, r as u64);
         let ng = indexed_ref.good_blocks.len();
         let nb = indexed_ref.bad_blocks.len();
 
-        for r in start..end {
-            let mut rng = Xoshiro256PlusPlus::derive_stream(config.seed, r as u64);
-            ws.m0.fill(0);
-            ws.m1.fill(0);
+        if use_direct {
+            ws.g_cnt_u8.fill(0);
+            ws.b_cnt_u8.fill(0);
+            let mut overflow = false;
+            let ng_u32 = ng as u32;
+            let nb_u32 = nb as u32;
 
-            let (n0, n1) = match config.strategy {
-                BootstrapStrategy::Stratified => {
-                    for _ in 0..ng {
-                        let blk = indexed_ref.good_blocks[rng.gen_range_usize(ng)?] as usize;
-                        ws.m0[blk] += 1;
-                    }
-                    for _ in 0..nb {
-                        let blk = indexed_ref.bad_blocks[rng.gen_range_usize(nb)?] as usize;
-                        ws.m1[blk] += 1;
-                    }
-                    (ng, nb)
+            // 4x-unrolled divisionless Lemire resampling (2 indices per 64-bit RNG draw).
+            let mut rem_g = ng;
+            while rem_g >= 4 {
+                let r0 = rng.next_u64();
+                let r1 = rng.next_u64();
+                let i0 = rng.map_u32_range(r0 as u32, ng_u32);
+                let i1 = rng.map_u32_range((r0 >> 32) as u32, ng_u32);
+                let i2 = rng.map_u32_range(r1 as u32, ng_u32);
+                let i3 = rng.map_u32_range((r1 >> 32) as u32, ng_u32);
+                let v0 = ws.g_cnt_u8[i0];
+                let v1 = ws.g_cnt_u8[i1];
+                let v2 = ws.g_cnt_u8[i2];
+                let v3 = ws.g_cnt_u8[i3];
+                if v0 >= u8::MAX - 3 || v1 >= u8::MAX - 3 || v2 >= u8::MAX - 3 || v3 >= u8::MAX - 3
+                {
+                    overflow = true;
+                    break;
                 }
-                BootstrapStrategy::Unstratified => {
-                    let mut c0 = 0usize;
-                    let mut c1 = 0usize;
-                    for _ in 0..n {
-                        let pick = rng.gen_range_usize(n)?;
-                        let blk = indexed_ref.orig_to_block[pick] as usize;
-                        if y[pick] == 0 {
-                            ws.m0[blk] += 1;
-                            c0 += 1;
+                ws.g_cnt_u8[i0] += 1;
+                ws.g_cnt_u8[i1] += 1;
+                ws.g_cnt_u8[i2] += 1;
+                ws.g_cnt_u8[i3] += 1;
+                rem_g -= 4;
+            }
+            if !overflow {
+                while rem_g > 0 {
+                    let x = rng.next_u64();
+                    let i0 = rng.map_u32_range(x as u32, ng_u32);
+                    if let Some(nv) = ws.g_cnt_u8[i0].checked_add(1) {
+                        ws.g_cnt_u8[i0] = nv;
+                    } else {
+                        overflow = true;
+                        break;
+                    }
+                    rem_g -= 1;
+                    if rem_g > 0 {
+                        let i1 = rng.map_u32_range((x >> 32) as u32, ng_u32);
+                        if let Some(nv) = ws.g_cnt_u8[i1].checked_add(1) {
+                            ws.g_cnt_u8[i1] = nv;
                         } else {
-                            ws.m1[blk] += 1;
-                            c1 += 1;
+                            overflow = true;
+                            break;
+                        }
+                        rem_g -= 1;
+                    }
+                }
+            }
+            if !overflow {
+                let mut rem_b = nb;
+                while rem_b >= 4 {
+                    let r0 = rng.next_u64();
+                    let r1 = rng.next_u64();
+                    let i0 = rng.map_u32_range(r0 as u32, nb_u32);
+                    let i1 = rng.map_u32_range((r0 >> 32) as u32, nb_u32);
+                    let i2 = rng.map_u32_range(r1 as u32, nb_u32);
+                    let i3 = rng.map_u32_range((r1 >> 32) as u32, nb_u32);
+                    if ws.b_cnt_u8[i0] >= u8::MAX - 3
+                        || ws.b_cnt_u8[i1] >= u8::MAX - 3
+                        || ws.b_cnt_u8[i2] >= u8::MAX - 3
+                        || ws.b_cnt_u8[i3] >= u8::MAX - 3
+                    {
+                        overflow = true;
+                        break;
+                    }
+                    ws.b_cnt_u8[i0] += 1;
+                    ws.b_cnt_u8[i1] += 1;
+                    ws.b_cnt_u8[i2] += 1;
+                    ws.b_cnt_u8[i3] += 1;
+                    rem_b -= 4;
+                }
+                if !overflow {
+                    while rem_b > 0 {
+                        let x = rng.next_u64();
+                        let i0 = rng.map_u32_range(x as u32, nb_u32);
+                        if let Some(nv) = ws.b_cnt_u8[i0].checked_add(1) {
+                            ws.b_cnt_u8[i0] = nv;
+                        } else {
+                            overflow = true;
+                            break;
+                        }
+                        rem_b -= 1;
+                        if rem_b > 0 {
+                            let i1 = rng.map_u32_range((x >> 32) as u32, nb_u32);
+                            if let Some(nv) = ws.b_cnt_u8[i1].checked_add(1) {
+                                ws.b_cnt_u8[i1] = nv;
+                            } else {
+                                overflow = true;
+                                break;
+                            }
+                            rem_b -= 1;
                         }
                     }
-                    if c0 == 0 || c1 == 0 {
-                        local.push(None);
-                        continue;
-                    }
-                    (c0, c1)
                 }
-            };
+            }
 
-            let m = evaluate_from_block_counts(indexed_ref, &mut ws, n0, n1, config)?;
-            local.push(Some(m));
+            if !overflow {
+                if !indexed_ref.is_bad_unique.is_empty() {
+                    return Ok(Some(evaluate_direct_unique_eq_hl(
+                        &indexed_ref.unique_p,
+                        &indexed_ref.is_bad_unique,
+                        &ws.g_cnt_u8,
+                        &ws.b_cnt_u8,
+                        config,
+                    )));
+                }
+                return Ok(Some(evaluate_direct_stratified_eq_hl(
+                    &indexed_ref.good_p_sorted,
+                    &indexed_ref.bad_p_sorted,
+                    &ws.g_cnt_u8,
+                    &ws.b_cnt_u8,
+                    config,
+                )));
+            }
+            // Extremely rare u8 overflow fallback: replay same seed with exact u32 counters.
+            rng = Xoshiro256PlusPlus::derive_stream(config.seed, r as u64);
+            ws.ensure_block_bufs(n_blocks);
         }
 
-        Ok(local)
+        ws.m0.fill(0);
+        ws.m1.fill(0);
+        let (n0, n1) = match config.strategy {
+            BootstrapStrategy::Stratified => {
+                let ng_u32 = ng as u32;
+                let nb_u32 = nb as u32;
+                let mut rem_g = ng;
+                while rem_g > 0 {
+                    let x = rng.next_u64();
+                    let blk0 =
+                        indexed_ref.good_blocks[rng.map_u32_range(x as u32, ng_u32)] as usize;
+                    ws.m0[blk0] += 1;
+                    rem_g -= 1;
+                    if rem_g > 0 {
+                        let blk1 = indexed_ref.good_blocks
+                            [rng.map_u32_range((x >> 32) as u32, ng_u32)]
+                            as usize;
+                        ws.m0[blk1] += 1;
+                        rem_g -= 1;
+                    }
+                }
+                let mut rem_b = nb;
+                while rem_b > 0 {
+                    let x = rng.next_u64();
+                    let blk0 = indexed_ref.bad_blocks[rng.map_u32_range(x as u32, nb_u32)] as usize;
+                    ws.m1[blk0] += 1;
+                    rem_b -= 1;
+                    if rem_b > 0 {
+                        let blk1 = indexed_ref.bad_blocks
+                            [rng.map_u32_range((x >> 32) as u32, nb_u32)]
+                            as usize;
+                        ws.m1[blk1] += 1;
+                        rem_b -= 1;
+                    }
+                }
+                (ng, nb)
+            }
+            BootstrapStrategy::Unstratified => {
+                let mut c0 = 0usize;
+                let mut c1 = 0usize;
+                let n_u32 = n as u32;
+                let mut rem = n;
+                while rem > 0 {
+                    let x = rng.next_u64();
+                    let pick0 = rng.map_u32_range(x as u32, n_u32);
+                    let blk0 = indexed_ref.orig_to_block[pick0] as usize;
+                    if y[pick0] == 0 {
+                        ws.m0[blk0] += 1;
+                        c0 += 1;
+                    } else {
+                        ws.m1[blk0] += 1;
+                        c1 += 1;
+                    }
+                    rem -= 1;
+                    if rem > 0 {
+                        let pick1 = rng.map_u32_range((x >> 32) as u32, n_u32);
+                        let blk1 = indexed_ref.orig_to_block[pick1] as usize;
+                        if y[pick1] == 0 {
+                            ws.m0[blk1] += 1;
+                            c0 += 1;
+                        } else {
+                            ws.m1[blk1] += 1;
+                            c1 += 1;
+                        }
+                        rem -= 1;
+                    }
+                }
+                if c0 == 0 || c1 == 0 {
+                    return Ok(None);
+                }
+                (c0, c1)
+            }
+        };
+
+        Ok(Some(evaluate_from_block_counts(
+            indexed_ref,
+            ws,
+            n0,
+            n1,
+            config,
+        )?))
     };
 
     let all_reps: Vec<Option<SampleMetrics>> = if n_threads == 1 {
-        run_range(0, config.n_replicates)?
+        let mut ws =
+            BootstrapWorkspace::new(n_blocks, n_psi_bins, config.hl_groups, direct_ng, direct_nb);
+        let mut flat = Vec::with_capacity(config.n_replicates);
+        for r in 0..config.n_replicates {
+            flat.push(run_one_replicate(r, &mut ws)?);
+        }
+        flat
     } else {
-        let chunk = config.n_replicates.div_ceil(n_threads);
-        let mut chunk_outs: Vec<Result<Vec<Option<SampleMetrics>>>> = Vec::with_capacity(n_threads);
+        // Dynamic work-stealing across heterogeneous P/E cores while storing `(r, sample)`
+        // to preserve exact replicate ordering and bit-for-bit thread-count invariance.
+        type WorkerRepResult = Result<Vec<(usize, Option<SampleMetrics>)>>;
+        let next_rep = AtomicUsize::new(0);
+        let next_rep_ref = &next_rep;
+        let total_reps = config.n_replicates;
+        let mut worker_outs: Vec<WorkerRepResult> = Vec::with_capacity(n_threads);
         thread::scope(|sc| {
-            let mut handles = Vec::new();
-            for start in (0..config.n_replicates).step_by(chunk) {
-                let end = (start + chunk).min(config.n_replicates);
-                handles.push(sc.spawn(move || run_range(start, end)));
+            let mut handles = Vec::with_capacity(n_threads);
+            for _ in 0..n_threads {
+                handles.push(sc.spawn(move || {
+                    let mut ws = BootstrapWorkspace::new(
+                        n_blocks,
+                        n_psi_bins,
+                        config.hl_groups,
+                        direct_ng,
+                        direct_nb,
+                    );
+                    let mut local = Vec::new();
+                    loop {
+                        let r = next_rep_ref.fetch_add(1, Ordering::Relaxed);
+                        if r >= total_reps {
+                            break;
+                        }
+                        local.push((r, run_one_replicate(r, &mut ws)?));
+                    }
+                    Ok(local)
+                }));
             }
             for h in handles {
                 match h.join() {
-                    Ok(res) => chunk_outs.push(res),
-                    Err(_) => chunk_outs.push(Err(CreditscoreError::InvalidParameter {
+                    Ok(res) => worker_outs.push(res),
+                    Err(_) => worker_outs.push(Err(CreditscoreError::InvalidParameter {
                         name: "n_threads".to_string(),
                         detail: "worker thread panicked during bootstrap".to_string(),
                     })),
                 }
             }
         });
-        let mut flat = Vec::with_capacity(config.n_replicates);
-        for chunk_res in chunk_outs {
-            flat.extend(chunk_res?);
+        let mut flat: Vec<Option<SampleMetrics>> = vec![None; total_reps];
+        for w_res in worker_outs {
+            for (r, m) in w_res? {
+                flat[r] = m;
+            }
         }
         flat
     };

@@ -2,180 +2,188 @@
 
 **Credit Risk Scorecard: Optimal Monotonic WoE Binning, L2 Logistic PDO Scaling, KS/Gini/PSI & PD Calibration in Pure Base Rust**
 
-`creditscore-rs` is a pure base Rust (`std`-only, zero external crate dependencies) credit risk scorecard development, validation, and Basel IRB probability-of-default (PD) backtesting engine. It implements exact 3D Bellman dynamic-programming optimal monotonic Weight-of-Evidence (WoE) & Information Value (IV) binning, Jacobi-preconditioned L2-regularized Newton-CG logistic regression with Points-to-Double-the-Odds (PDO) scaling, exact $O(N \log N)$ AUROC/Gini/DeLong/KS/Hosmer-Lemeshow $\chi^2$/Brier/PSI/CSI diagnostics, finite-sample Basel binomial and Vasicek correlated default backtesting, and thread-count-invariant parallel bootstrap confidence intervals.
+`creditscore-rs` is a pure base Rust (`std`-only, zero external crate dependencies) engine for credit risk scorecard estimation, regulatory discrimination/calibration validation, and Basel IRB probability-of-default (PD) backtesting. It implements exact 3D Bellman dynamic-programming optimal monotonic Weight-of-Evidence (WoE) and Information Value (IV) binning, L2-regularized Newton-CG / Cholesky logistic regression with Points-to-Double-the-Odds (PDO) scaling, exact $O(N \log N)$ AUROC/Gini/DeLong/KS/Hosmer-Lemeshow $\chi^2$/Brier/PSI/CSI diagnostics, finite-sample Basel binomial and Vasicek correlated default backtesting, and thread-count-invariant parallel bootstrap confidence intervals.
 
 ---
 
-## Why Pure Base Rust for Credit Risk Research?
+## 1. Overview & Why Pure Base Rust Matters
 
-Empirical credit risk modeling pipelines routinely combine four separate stacks: a binning package (`optbinning` or custom R/Mata loops), a generalized linear solver (`scikit-learn`, `statsmodels`, R `glm.fit`, or Stata `logit`), adaptive numerical quadrature (`scipy.integrate.quad`) for correlated default tails, and custom resampling loops for bootstrap intervals. On a 250,000-loan portfolio with 15 characteristics and 200 bootstrap replicates, that orchestration runs in 1.5 s (Python) to 15.7 s (StataNow) while introducing subtle cross-platform drift from BLAS/LAPACK bindings, C-runtime math differences, and inconsistent tie-breaking or missing-value rules.
+Empirical credit-risk modeling pipelines typically stitch together four separate numerical runtimes: an optimal binning solver (`optbinning` or ad-hoc quantile loops), a penalized generalized linear solver (`scikit-learn`, `statsmodels`, R `glm.fit`, or Stata `logit`), adaptive numerical quadrature (`scipy.integrate.quad`) for correlated Vasicek default tails, and custom resampling loops for bootstrap confidence intervals. On a 250,000-loan portfolio with 15 characteristics and 200 bootstrap replicates, that multi-runtime stack takes `1.48 s` (Python) to `16.93 s` (StataNow) while exposing research outputs to subtle cross-platform drift from BLAS/LAPACK backends, C-runtime math differences, inconsistent tie-block handling, and divergent missing-value conventions.
 
-`creditscore-rs` eliminates those failure modes by design:
+`creditscore-rs` eliminates both the runtime bottleneck and the dependency drift:
 
-- **Zero external dependencies:** `crates/creditscore-core/Cargo.toml` has an empty `[dependencies]` section; `crates/creditscore-cli/Cargo.toml` depends solely on `creditscore-core` (no `clap`, `serde`, `rand`, BLAS, or C libraries).
-- **Memory-safe & panic-free library surface:** `#![forbid(unsafe_code)]` is enforced on both crates. All fallible library and CLI paths return `Result<T, CreditscoreError>` with zero `unwrap()`, `expect()`, `panic!()`, or `todo!()` calls.
-- **Full IEEE-754 `f64` numerical transparency:** Kahan-Babuška-Neumaier compensated summation, Welford online variance, exact `u128`/`i128` Mann-Whitney concordance, overflow-free sigmoid/softplus/logistic weights, pure-`std` special functions (`erf`/`erfc`, Acklam + Halley $\Phi^{-1}$, Lanczos $\ln\Gamma$, regularized incomplete gamma/beta and inverses, Kolmogorov/Jacobi theta $Q_{\text{KS}}$), and adaptive 32-point Gauss-Legendre quadrature over $[-37, 37]$.
-- **Deterministic multi-core parallelism:** `std::thread::scope` parallelizes feature binning, row-chunk Newton-CG evaluations, scoring, and bootstrap replicates. Per-replicate `SplitMix64` $\to$ `Xoshiro256PlusPlus` seeding yields bit-for-bit identical output regardless of thread count.
-- **Air-gapped reproducibility & local CI:** No external package registry fetches or hosted CI workflows (`scripts/verify.sh` runs all four gates locally).
+- **Zero external dependencies:** [`crates/creditscore-core/Cargo.toml`](crates/creditscore-core/Cargo.toml) has an empty `[dependencies]` table; [`crates/creditscore-cli/Cargo.toml`](crates/creditscore-cli/Cargo.toml) depends solely on `creditscore-core` (no `clap`, `serde`, `rand`, BLAS, or C toolchains).
+- **Memory-safe & panic-free library surface:** `#![forbid(unsafe_code)]` is enforced across both crates. All fallible library and CLI paths return `Result<T, CreditscoreError>` with zero `unwrap()`, `expect()`, or `panic!()` calls.
+- **Strict IEEE-754 `f64` numerical transparency:** Kahan-Babuška-Neumaier compensated summation, Welford online variance, exact `u128`/`i128` Mann-Whitney concordance, overflow-free sigmoid/softplus/logistic weights, pure-`std` special functions (`erf`/`erfc`, Acklam + Halley $\Phi^{-1}$, Lanczos $\ln\Gamma$, regularized incomplete gamma/beta and inverses, Kolmogorov/Jacobi theta $Q_{\text{KS}}$), and transition-bracketed 32-point Gauss-Legendre quadrature over $[-37, 37]$.
+- **Deterministic multi-core scaling:** `std::thread::scope` parallelizes feature binning, row-chunk objective/gradient/Hessian evaluations, scoring, and bootstrap replicates. Per-replicate `SplitMix64` $\to$ `Xoshiro256PlusPlus` seeding produces bit-for-bit identical output regardless of thread count.
+- **Air-gapped reproducibility & local CI:** Zero `.github/workflows/` files; all verification gates run locally via [`scripts/verify.sh`](scripts/verify.sh).
 
 ### Workspace Layout
 
 ```text
 creditscore-rs/
 ├── crates/
-│   ├── creditscore-core/   # Pure-std library (0 external dependencies; 12 modules, 53 tests)
-│   └── creditscore-cli/    # Zero-dependency CLI binary `creditscore` (6 integration tests)
+│   ├── creditscore-core/   # Pure-std library (0 external crates; 12 modules)
+│   └── creditscore-cli/    # Zero-dependency `creditscore` CLI binary
+├── examples/
+│   ├── phd_replication.rs  # Monte Carlo size/power & SBA-calibrated IRB study
+│   └── real_data_analysis.py # FDIC Call Reports empirical banking panel runner
 ├── wrappers/
-│   ├── python/creditscore_py.py  # Zero-extra-crate Python + NumPy wrapper with doctests
-│   ├── r/creditscore.R           # Zero-extra-crate R wrapper (data.table::fwrite + base JSON)
-│   └── stata/creditscore.ado     # Zero-dependency Stata .ado command (e()/r() + Mata parser)
+│   ├── python/creditscore_py.py  # Zero-extra-crate Python + NumPy wrapper
+│   ├── r/creditscore.R           # Zero-extra-crate R wrapper
+│   └── stata/creditscore.ado     # Pure Stata + Mata wrapper
 ├── docs/
-│   ├── MATH_SPEC.md        # Complete mathematical specification & complexity proofs
-│   ├── DATA_PROVENANCE.md  # US SBA 7(a) aggregate calibration moments & dataset manifest
-│   └── AUDIT_REPORT.md     # Adversarial numerical, econometric & fairness audit report
-├── benchmarks/             # Cross-engine harnesses (Rust, Python, R 4.6.2, StataNow 19.5 SE)
-│   └── results.json        # Live measured fleet timings & cross-engine parity payload
-└── scripts/verify.sh       # Local CI gate: workflow check, fmt, clippy -D warnings, release tests
+│   ├── MATH_SPEC.md        # Full mathematical specification & complexity proofs
+│   ├── DATA_PROVENANCE.md  # US SBA 7(a) aggregate calibration moments & manifest
+│   ├── AUDIT_REPORT.md     # Adversarial numerical, econometric & fairness audit
+│   ├── EMPIRICAL_RESULTS.md # Real FDIC Call Reports empirical validation report
+│   └── PHD_GUIDE.md        # Econometric replication guide
+├── benchmarks/             # Cross-engine harnesses (Rust, Python, R, StataNow)
+│   └── results.json        # Live measured fleet timings & parity results
+└── scripts/verify.sh       # Local CI: workflow check, fmt, clippy, release tests
 ```
 
 ---
 
-## Live Measured Benchmarks
+## 2. Live Measured Benchmarks
 
-All timings and parity figures in this section come directly from [`benchmarks/results.json`](benchmarks/results.json) (measured `2026-12-29T05:25:23Z`).
+All timings, thread-scaling ratios, estimates, and parity discrepancies below are taken exclusively from [`benchmarks/results.json`](benchmarks/results.json) (measured `2026-12-29T17:42:52Z`, primary host `ms5`).
 
-**Dataset Specification (`benchmarks/data/scale.csv`):**
+**Benchmark Portfolio (`benchmarks/data/scale.csv`):**
 - $N = 250{,}000$ loans, $p = 15$ numeric risk features, $B = 39{,}359$ defaults (observed default rate `0.157436` / `15.7436%`), `200` stratified bootstrap replicates (including Hosmer-Lemeshow $\chi^2$).
-- **Data provenance** ([`docs/DATA_PROVENANCE.md`](docs/DATA_PROVENANCE.md)): The local fleet file `$REAL_DATA_DIR/sba_status_real.csv` (sourced from `b1/finobservatory/data/parquet/sba_status.parquet`) contains US SBA 7(a) & 504 program-by-status aggregate totals (`1,400,048` resolved 7(a) loans: `1,179,360` PIF, `220,688` CHGOFF, `15.7629%` resolved default rate, `62.3401%` gross charge-off loss rate) rather than loan-level microdata. `benchmarks/data/parity.csv` (seed `42`, $N=10{,}000$) and `benchmarks/data/scale.csv` (seed `1042`, $N=250{,}000$) are generated deterministically by `benchmarks/generate_data.py` calibrated to those exact SBA 7(a) aggregate moments.
+- **Data provenance** ([`docs/DATA_PROVENANCE.md`](docs/DATA_PROVENANCE.md)): The local fleet file `$REAL_DATA_DIR/sba_status_real.csv` (from `b1/finobservatory/data/parquet/sba_status.parquet`) provides US SBA 7(a) & 504 program-by-status aggregate totals (`1,400,048` resolved 7(a) loans: `1,179,360` PIF, `220,688` CHGOFF, `15.7629%` resolved default rate, `62.3401%` gross charge-off loss rate) rather than loan-level microdata. `benchmarks/data/parity.csv` (seed `42`, $N = 10{,}000$) and `benchmarks/data/scale.csv` (seed `1042`, $N = 250{,}000$) are deterministically generated micro-datasets calibrated to those exact SBA 7(a) aggregate moments.
 
 ### Cross-Fleet End-to-End Performance (`scale.csv`: $N = 250{,}000, p = 15, B = 200$)
 
-| Host / Machine | Engine | Threads | Runs | Warm Compute Median (ms) | Cold E2E (ms) | CSV I/O (ms) | Same-Host Speedup (Compute / Cold E2E) | Max Abs Diff vs Rust `ms5` (13 scale metrics) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| `ms5` (Apple M5 Max) | **Rust `creditscore` 0.1.0** | 18 | 3 | **99.33** (`97.33–107.57`) | 207.07 | 68.84 | **1.00x / 1.00x** | `0.00e+00` (baseline) |
-| `ms5` (Apple M5 Max) | Python 3.12.14 (`numpy`/`scipy`/`sklearn`) | — | 3 | 1,511.46 (`1,505.91–1,535.30`) | 1,556.68 | 21.37 | **15.22x / 7.52x** | `4.62e-14` (`hosmer_lemeshow_chi2`) |
-| `m5` (Apple M5) | **Rust `creditscore` 0.1.0** | 10 | 3 | **175.37** (`173.34–175.94`) | 261.87 | 86.77 | **1.00x / 1.00x** | `2.22e-16` (`intercept`) |
-| `m5` (Apple M5) | R 4.6.2 (`aarch64-apple-darwin27.0.0`) | — | 3 | 4,097.00 (`4,083.00–4,234.00`) | 4,266.00 | 32.00 | **23.36x / 16.29x** (`41.25x` vs `ms5`) | `2.18e-10` (`log_likelihood`) |
-| `m4` (Apple M4) | **Rust `creditscore` 0.1.0** | 10 | 3 | **193.39** (`191.33–196.57`) | 253.80 | 63.17 | **1.00x / 1.00x** | `2.22e-16` (`intercept`) |
-| `m4` (Apple M4) | Python 3.12.13 (`numpy`/`scipy`/`sklearn`) | — | 3 | 1,721.27 (`1,718.99–1,724.59`) | 1,747.24 | 25.97 | **8.90x / 6.88x** | `4.62e-14` (`hosmer_lemeshow_chi2`) |
-| `mm4` (Mac Mini M4) | **Rust `creditscore` 0.1.0** | 10 | 3 | **247.34** (`231.94–256.50`) | 333.78 | 96.59 | **1.00x / 1.00x** | `2.22e-16` (`intercept`) |
-| `mm4` (Mac Mini M4) | StataNow 19.5 SE (Mata + Stata) | — | 2\* | 15,745.50 (`15,718.00` compute) | 16,338.00 | 1,005.00 | **63.66x / 48.95x** (`158.52x` vs `ms5`) | `2.13e-14` (`hosmer_lemeshow_chi2`) |
-| `b1` (Linux x86_64) | Rust `creditscore` (`rust_b1`) | — | — | *Not measured (`null`)* | — | — | — | — |
+| Host / Engine Key | Runtime & Platform | Threads | Runs | Warm Compute Median (ms) | Range (min–max ms) | Cold E2E (ms) | CSV I/O (ms) | Same-Host Speedup (Compute / Cold E2E) | Max Abs Diff vs `rust_ms5` (13 scale metrics) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ms5` (`rust_ms5`) | **Rust `creditscore` 0.1.0** | 18 | 3 | **46.76** | `46.52–46.94` | 108.71 | 59.03 | **1.00x / 1.00x** | `0.00e+00` (baseline) |
+| `ms5` (`python_ms5`) | Python `3.12.14` (`darwin`) | — | 3 | 1,483.98 | `1,483.00–1,488.52` | 1,506.72 | 18.19 | **31.73x / 13.86x** | `4.62e-14` (`hosmer_lemeshow_chi2`) |
+| `m5` (`rust_m5`) | **Rust `creditscore` 0.1.0** | 10 | 3 | **87.66** | `86.43–87.73` | 151.98 | 65.61 | **1.00x / 1.00x** | `0.00e+00` (exact match) |
+| `m5` (`r_m5`) | R `4.6.2` (`aarch64-apple-darwin27.0.0`) | — | 3 | 4,234.00 | `4,233.00–4,448.00` | 4,483.00 | 35.00 | **48.30x / 29.50x** (`90.54x` vs `rust_ms5`) | `2.18e-10` (`log_likelihood`) |
+| `m4` (`rust_m4`) | **Rust `creditscore` 0.1.0** | 10 | 3 | **108.01** | `106.67–108.93` | 176.15 | 71.46 | **1.00x / 1.00x** | `0.00e+00` (exact match) |
+| `m4` (`python_m4`) | Python `3.12.13` (`darwin`) | — | 3 | 2,332.16 | `2,271.39–2,519.55` | 2,306.27 | 34.88 | **21.59x / 13.09x** | `4.62e-14` (`hosmer_lemeshow_chi2`) |
+| `mm4` (`rust_mm4`) | **Rust `creditscore` 0.1.0** | 10 | 3 | **121.33** | `117.68–124.28` | 201.17 | 72.61 | **1.00x / 1.00x** | `0.00e+00` (exact match) |
+| `mm4` (`stata_mm4`) | StataNow `19.5` SE | — | 2\* | 16,933.00 (`16,915.50` compute) | `15,931.00–17,935.00` | 16,509.00 | 578.00 | **139.56x / 82.07x** (`362.09x` vs `rust_ms5`) | `2.13e-14` (`hosmer_lemeshow_chi2`) |
+| `b1` (`rust_b1`) | Rust (`rust_b1`) | — | — | *Skipped (`null`)* | — | — | — | — | — |
 
-Notes:
-- `*` StataNow 19.5 SE ran 2 warm iterations (`15,333.00 ms`, `16,158.00 ms`; `38.8s` total elapsed) to stay safely under the 60s batch timeout (`scale_note` in `benchmarks/results.json`). Its reported `scale_compute_ms_median` is `15,718.00 ms` (`63.55x` vs `rust_mm4`).
-- Python peak RSS on `scale.csv`: `433.19 MB` (`ms5`) and `404.72 MB` (`m4`).
-- `rust_b1` is `null` in `benchmarks/results.json` and was not measured on Linux x86_64 in this run.
+Notes from `benchmarks/results.json`:
+- `*` `stata_mm4` ran 2 warm iterations (`scale_note`: `"Capped at 2 iterations (37.1s elapsed) to stay safely under 60s batch timeout"`). Its `scale_ms_median` is `16,933.00 ms` (`139.56x` vs `rust_mm4`) and its `scale_compute_ms_median` is `16,915.50 ms` (`139.42x` vs `rust_mm4`).
+- `rust_b1` is `null` in `benchmarks/results.json` (not measured on `b1` in this run).
+- Python peak RSS on `scale.csv`: `416.22 MB` (`python_ms5`) and `431.56 MB` (`python_m4`).
+
+### Rust Multi-Core Thread Scaling (`scale.csv`)
+
+| Host | 1-Thread Compute (ms) | Multi-Thread Compute (ms) | Threads | Parallel Speedup |
+|---|---:|---:|---:|---:|
+| `ms5` | `374.91` | `46.76` | 18 | **8.02x** |
+| `m5` | `390.42` | `87.66` | 10 | **4.45x** |
+| `m4` | `430.02` | `108.01` | 10 | **3.98x** |
+| `mm4` | `436.93` | `121.33` | 10 | **3.60x** |
 
 ### Per-Stage Compute Breakdown (`scale.csv`, median ms)
 
 | Stage | Rust `ms5` | Python `ms5` | Speedup (`ms5`) | Rust `m5` | R 4.6.2 `m5` | Speedup (`m5`) | Rust `mm4` | StataNow `mm4` | Speedup (`mm4`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Optimal DP WoE/IV Binning | 8.49 | 334.02 | **39.36x** | 14.69 | 356.00 | **24.23x** | 29.40 | 2,627.00 | **89.35x** |
-| WoE Matrix Transform | 0.78 | 40.39 | **51.49x** | 1.40 | 58.00 | **41.45x** | 2.17 | 115.50 | **53.11x** |
-| L2 Newton-CG Logistic Regression | 30.06 | 229.88 | **7.65x** | 47.21 | 2,068.00 | **43.80x** | 66.28 | 4,558.00 | **68.77x** |
-| PDO Scorecard Scoring | 2.43 | 38.97 | **16.01x** | 4.08 | 57.00 | **13.97x** | 5.71 | 231.50 | **40.57x** |
-| Validation (AUROC/DeLong/KS/HL/Brier) | 4.39 | 71.60 | **16.31x** | 5.38 | 15.00 | **2.79x** | 5.28 | 133.00 | **25.21x** |
-| 50/50 Split PSI | 1.78 | 5.45 | **3.07x** | 2.19 | 9.00 | **4.11x** | 2.19 | 34.00 | **15.52x** |
-| Basel Binomial + Vasicek Backtest | 0.72 | 94.47 | **131.10x** | 0.87 | 2.00 | **2.29x** | 0.89 | 1.50 | **1.69x** |
-| Stratified Bootstrap (`B = 200`, incl. HL $\chi^2$) | 50.36 | 700.13 | **13.90x** | 98.57 | 1,545.00 | **15.67x** | 134.93 | 8,017.50 | **59.42x** |
-| **Total Warm Compute Median** | **99.33** | **1,511.46** | **15.22x** | **175.37** | **4,097.00** | **23.36x** | **247.34** | **15,745.50** | **63.66x** |
+| Optimal DP WoE/IV Binning | 6.30 | 322.68 | **51.19x** | 14.69 | 366.00 | **24.92x** | 21.53 | 2,869.50 | **133.29x** |
+| WoE Matrix Transform | 0.76 | 39.03 | **51.69x** | 1.50 | 61.00 | **40.74x** | 3.08 | 121.50 | **39.42x** |
+| L2 Logistic Regression | 13.31 | 224.75 | **16.89x** | 24.53 | 2,137.00 | **87.11x** | 36.62 | 5,021.50 | **137.12x** |
+| PDO Scorecard Scoring | 0.87 | 38.92 | **44.91x** | 2.31 | 58.00 | **25.15x** | 4.14 | 224.50 | **54.17x** |
+| Validation (AUROC/DeLong/KS/HL/Brier) | 3.07 | 71.15 | **23.20x** | 3.66 | 16.00 | **4.37x** | 3.41 | 135.50 | **39.72x** |
+| 50/50 Split PSI | 1.26 | 5.43 | **4.30x** | 1.50 | 9.00 | **6.00x** | 1.38 | 36.00 | **26.05x** |
+| Basel Binomial + Vasicek Backtest | 0.70 | 92.14 | **132.56x** | 0.83 | 1.00 | **1.21x** | 0.84 | 1.00 | **1.19x** |
+| Stratified Bootstrap (`B = 200`, incl. HL $\chi^2$) | 20.35 | 689.68 | **33.88x** | 38.22 | 1,603.00 | **41.94x** | 48.92 | 8,506.00 | **173.87x** |
+| **Total Warm Compute Median** | **46.76** | **1,483.98** | **31.73x** | **87.66** | **4,234.00** | **48.30x** | **121.33** | **16,933.00** | **139.56x** |
 
-*Note:* Per-stage medians are taken independently across runs, so their sum may differ slightly from the reported total warm compute median.
+*Note:* Stage medians are computed independently across runs, so their sum can differ slightly from the total warm compute median.
 
 ### Realized Scale Scorecard Estimates (`rust_ms5`, `scale.csv`, $\lambda = 1.0$)
 
-| Metric | Value |
+| Metric | Measured Value |
 |---|---:|
 | Total IV Sum (15 features) | `4.406350` |
 | Intercept $\hat{\beta}_0$ | `-1.724762` |
 | Log-Likelihood $\ell(\hat{\boldsymbol{\theta}})$ | `-75,802.1683` |
 | McFadden $R^2$ | `0.303599` |
-| Newton / Total CG Iterations | `15` / `40` ($\|g\|_\infty = 2.33 \times 10^{-12}$) |
+| Newton / Total CG Iterations | `8` / `0` (direct Cholesky Newton for $d \le 128$; $\|g\|_\infty = 2.72 \times 10^{-12}$) |
 | AUROC (DeLong SE) | `0.863870` (`0.000955`) |
-| 95% Stratified Bootstrap AUROC CI | `[0.861891, 0.865607]` |
+| 95% Stratified Bootstrap AUROC CI | `[0.862349, 0.865806]` |
 | Gini (Accuracy Ratio) | `0.727740` |
 | Kolmogorov-Smirnov (KS) | `0.564674` |
 | Hosmer-Lemeshow $\chi^2_8$ ($p$-value) | `8.997095` (`0.342541`) |
 | Brier Score | `0.092959` |
 | 50/50 Split PSI | `0.000153` (`Stable`) |
 
-### Parity Dataset Summary (`parity.csv`: $N = 10{,}000, p = 15, B = 200$)
+### Parity Dataset Timings (`parity.csv`: $N = 10{,}000, p = 15, B = 200$)
 
-- `rust_parity` (`ms5`, 18T): `70.19 ms` full multi-model parity suite (bins, WoE L2, raw L2, raw MLE, scorecard, validation, portfolio & reference backtest, and 200 bootstrap reps).
-- `python_ms5`: `214.00 ms` warm compute median (`219.38 ms` cold E2E, `206.0 MB` peak RSS).
-- `python_m4`: `235.08 ms` warm compute median (`244.00 ms` cold E2E, `185.69 MB` peak RSS).
-- `r_m5`: `348.00 ms` warm compute median (`381.00 ms` cold E2E).
-- `stata_mm4`: `925.00 ms` parity compute (`6,312.00 ms` full harness including native Stata `roctab`, `ksmirnov`, `logit`, and `lfit`).
+- `rust_parity` (`ms5`, 18T): `63.82 ms` full multi-model parity suite (bins, WoE L2, raw L2, raw MLE, scorecard, validation, portfolio & reference backtest, and 200 bootstrap reps).
+- `python_ms5`: `208.42 ms` warm compute median (`218.45 ms` cold E2E, `206.03 MB` peak RSS).
+- `python_m4`: `252.68 ms` warm compute median (`273.08 ms` cold E2E, `185.52 MB` peak RSS).
+- `r_m5`: `335.00 ms` warm compute median (`367.00 ms` cold E2E).
+- `stata_mm4`: `543.00 ms` parity compute (`2,628.00 ms` full harness including native Stata `roctab`, `ksmirnov`, `logit`, and `lfit`).
 
 ---
 
-## Mathematical Formulation & Implemented Estimators
+## 3. Mathematical Formulation & Implemented Estimators
 
-Full derivations, edge-case specifications, and stability proofs appear in [`docs/MATH_SPEC.md`](docs/MATH_SPEC.md).
+Complete derivations, feasibility proofs, and special-function accuracy bounds are documented in [`docs/MATH_SPEC.md`](docs/MATH_SPEC.md).
 
-### 1. Exact 3D Bellman DP Optimal Monotonic WoE & IV Binning
+### 3.1 Exact 3D Bellman DP Optimal Monotonic WoE & IV Binning
 
-For binary target $y_i \in \{0, 1\}$ with $G = \sum (1 - y_i)$ goods and $B = \sum y_i$ bads, and optional Dirichlet smoothing $\alpha \ge 0$ (default $\alpha = 0$ with feasibility $g_k \ge 1, b_k \ge 1$), bin $k$ has shares:
+For binary target $y_i \in \{0, 1\}$ with $G = \sum_{i=1}^N (1 - y_i)$ goods, $B = \sum_{i=1}^N y_i$ bads, and optional Dirichlet smoothing $\alpha \ge 0$ (default $\alpha = 0$ with feasibility $g_k \ge 1, b_k \ge 1$), bin $k \in \{1, \dots, K\}$ has smoothed event/non-event shares (with $K_{\text{tot}} = K + \mathbb{I}(|\mathcal{B}_{\text{miss}}| > 0)$):
 
 $$p_k^{(0)}(\alpha) = \frac{g_k + \alpha}{G + K_{\text{tot}} \alpha}, \qquad p_k^{(1)}(\alpha) = \frac{b_k + \alpha}{B + K_{\text{tot}} \alpha}$$
 
-Under the default `WoeConvention::GoodOverBad` ($s = +1$; `BadOverGood` uses $s = -1$):
+Under the default `WoeConvention::GoodOverBad` ($s = +1$; `BadOverGood` sets $s = -1$), bin WoE and total Information Value (Jeffreys divergence) are:
 
 $$\mathrm{WoE}_k = s \ln\!\left(\frac{p_k^{(0)}(\alpha)}{p_k^{(1)}(\alpha)}\right), \qquad \mathrm{IV} = \sum_{k=1}^{K} \left(p_k^{(0)}(\alpha) - p_k^{(1)}(\alpha)\right)\ln\!\left(\frac{p_k^{(0)}(\alpha)}{p_k^{(1)}(\alpha)}\right) + \mathbb{I}(|\mathcal{B}_{\text{miss}}| > 0)\,\mathrm{IV}_{\text{miss}}$$
 
-Missing (`NaN`) values are isolated in $\mathcal{B}_{\text{miss}}$ outside the numeric monotonicity constraint (Siddiqi, 2017). Because a naive 2D state $V(k, j)$ violates Bellman's principle of optimality under monotonicity, the state tracks the penultimate cutpoint $i$:
+Non-finite (`NaN`) observations are isolated in a dedicated missing bin $\mathcal{B}_{\text{miss}}$ excluded from the numeric monotonicity constraint (Siddiqi, 2017, Ch. 6). Because a 2D state $V(k, j)$ violates Bellman's principle of optimality under monotonicity, the DP augments the state with the penultimate cutpoint $i$:
 
 $$V(k, i, j) = v(i, j) + \max_{\substack{k-2 \le h < i \\ V(k-1, h, i) > -\infty \\ \mathcal{M}(w(h, i),\, w(i, j))}} V(k - 1, h, i)$$
 
-Sorted prefix-maximum binary search solves each feature in $O(N \log N + K_{\max} M^2 \log M)$ time over $M \le M_{\max}$ tie-aware atomic pre-bins (default $M_{\max} = 64$; `None` for exact all-unique support). Supported trends: `Auto`, `Increasing`, `Decreasing`, `Peak`, `Valley`, and `Unconstrained`.
+Sorted prefix-maximum binary search solves each feature globally over $M \le M_{\max}$ tie-aware atomic pre-bins (default $M_{\max} = 64$; `None` for exact all-unique support) in $O(N \log N + K_{\max} M^2 \log M)$ time. Supported trends: `Auto`, `Increasing`, `Decreasing`, `Peak`, `Valley`, and `Unconstrained`.
 
-### 2. L2-Regularized Newton-CG Logistic Regression
+### 3.2 L2-Regularized Newton-CG Logistic Regression
 
-With augmented design matrix $\tilde{X} = [\mathbf{1}_N, X]$, linear predictor $\eta_i = \tilde{\mathbf{x}}_i^\top \boldsymbol{\theta}$, and unpenalized intercept penalty $P = \mathrm{diag}(0, 1, \dots, 1)$:
+With augmented design matrix $\tilde{X} = [\mathbf{1}_N, X]$ (or $X$ when `fit_intercept = false`), linear predictor $\eta_i = \tilde{\mathbf{x}}_i^\top \boldsymbol{\theta}$, and unpenalized intercept penalty $P = \mathrm{diag}(0, 1, \dots, 1)$:
 
 $$J(\boldsymbol{\theta}) = \sum_{i=1}^{N} \left[\max(\eta_i, 0) + \ln\!\left(1 + e^{-|\eta_i|}\right) - y_i \eta_i\right] + \frac{\lambda}{2}\boldsymbol{\theta}^\top P \boldsymbol{\theta}$$
 
-Curvature weights avoid catastrophic cancellation in $1 - p_i$ via:
+Diagonal curvature weights avoid catastrophic cancellation in $1 - p_i$ via:
 
 $$w_i = p_i(1 - p_i) = \frac{e^{-|\eta_i|}}{\left(1 + e^{-|\eta_i|}\right)^2}$$
 
-The solver uses Jacobi-preconditioned matrix-free Conjugate Gradient with Eisenstat-Walker forcing tolerances, backtracking Armijo line search, exact chain-rule original-coordinate gradient monitoring under internal scaling, inverse-Hessian ($\widehat{\Sigma}_{\text{inv}} = H^{-1}$) and sandwich ($\widehat{\Sigma}_{\text{sand}} = H^{-1} I_{\text{obs}} H^{-1}$) covariances, nested no-intercept null log-likelihood $\ell_0 = -N \ln 2$, and effective degrees of freedom $\mathrm{df}_{\text{eff}} = \mathrm{tr}(H^{-1} I_{\text{obs}})$.
+For $d \le 128$, the solver runs direct Cholesky-factored Newton steps with Armijo backtracking (`cg_iters_total = 0`); for larger $d$ or scaled-gradient fallback, it switches seamlessly to Jacobi-preconditioned matrix-free Conjugate Gradient with Eisenstat-Walker forcing tolerances (`Nocedal & Wright, 2006`). Post-convergence inference computes inverse-Hessian ($\widehat{\Sigma}_{\text{inv}} = H^{-1}$) and sandwich ($\widehat{\Sigma}_{\text{sand}} = H^{-1} I_{\text{obs}} H^{-1}$) covariances, nested no-intercept null log-likelihood $\ell_0 = -N \ln 2$, and effective degrees of freedom $\mathrm{df}_{\text{eff}} = \mathrm{tr}(H^{-1} I_{\text{obs}})$.
 
-### 3. Points-to-Double-the-Odds (PDO) Scorecard Scaling
+### 3.3 Points-to-Double-the-Odds (PDO) Scorecard Scaling
 
-Given anchor score $S_0$, anchor Good:Bad odds $O_0$, and $\mathrm{PDO} > 0$:
+Following Siddiqi (2017, Ch. 10) and Thomas, Crook & Edelman (2017, Ch. 1), given anchor score $S_0$, anchor Good:Bad odds $O_0$, and $\mathrm{PDO} > 0$:
 
 $$\mathrm{Factor} = \frac{\mathrm{PDO}}{\ln 2}, \qquad \mathrm{Offset} = S_0 - \mathrm{Factor}\cdot\ln(O_0), \qquad S(\mathbf{x}) = \mathrm{Offset} - \mathrm{Factor}\cdot\eta(\mathbf{x})$$
 
-Both `BasePlusAttributes` ($B_0 = \mathrm{Offset} - \mathrm{Factor}\cdot\beta_0$, $a_{j,k} = -\mathrm{Factor}\cdot\beta_j\cdot\mathrm{WoE}_{j,k}$) and `DistributedIntercept` ($s_{j,k} = B_0/p - \mathrm{Factor}\cdot\beta_j\cdot\mathrm{WoE}_{j,k}$) allocations are implemented, with exact PD inversion:
+Both `BasePlusAttributes` ($B_0 = \mathrm{Offset} - \mathrm{Factor}\cdot\beta_0$, $a_{j,k} = -\mathrm{Factor}\cdot\beta_j\cdot\mathrm{WoE}_{j,k}$) and `DistributedIntercept` ($s_{j,k} = B_0/p - \mathrm{Factor}\cdot\beta_j\cdot\mathrm{WoE}_{j,k}$) decompositions are supported, with exact score-to-PD inversion:
 
 $$\mathrm{PD}(S) = \sigma\!\left(\frac{\mathrm{Offset} - S}{\mathrm{Factor}}\right)$$
 
-### 4. Discrimination, Calibration & Population Stability
+### 3.4 Discrimination, Calibration & Population Stability
 
-- **AUROC & Gini (exact `u128`/`i128` Mann-Whitney):** Over sorted tie blocks $b = 1, \dots, B_{\text{tie}}$ with cumulative goods $C_b^{(0)}$ and bads $C_b^{(1)}$:
-  $$\widehat{\mathrm{AUROC}} = \frac{1}{2 N_1 N_0}\sum_{b=1}^{B_{\text{tie}}} m_{b,1}\!\left(2 C_{b-1}^{(0)} + m_{b,0}\right), \qquad \widehat{\mathrm{Gini}} = 2\,\widehat{\mathrm{AUROC}} - 1$$
-  Standard errors follow DeLong, DeLong & Clarke-Pearson (1988) in $O(N \log N)$ via Sun & Xu (2014) placement values.
-- **Kolmogorov-Smirnov (KS):** Evaluated strictly at tie-block endpoints, $\mathrm{KS} = \max_{1 \le b \le B_{\text{tie}}} |C_b^{(0)}/N_0 - C_b^{(1)}/N_1|$, with both asymptotic Kolmogorov and Stephens (1970) finite-sample $p$-values.
+- **AUROC, Gini & DeLong SE (exact `u128`/`i128` Mann-Whitney):** Over sorted tie blocks $b = 1, \dots, B_{\text{tie}}$ with cumulative goods $C_b^{(0)}$ and bads $C_b^{(1)}$:
+  $$\widehat{\mathrm{AUROC}} = \frac{1}{2 N_1 N_0}\sum_{b=1}^{B_{\text{tie}}} m_{b,1}\!\left(2 C_{b-1}^{(0)} + m_{b,0}\right), \qquad \widehat{\mathrm{Gini}} = \widehat{\mathrm{AR}} = 2\,\widehat{\mathrm{AUROC}} - 1$$
+  Exact $O(N \log N)$ DeLong standard errors follow DeLong, DeLong & Clarke-Pearson (1988) and Sun & Xu (2014).
+- **Kolmogorov-Smirnov (KS):** Evaluated strictly at tie-block endpoints, $\mathrm{KS} = \max_{1 \le b \le B_{\text{tie}}} |C_b^{(0)}/N_0 - C_b^{(1)}/N_1|$, with asymptotic Kolmogorov and Stephens (1970) finite-sample $p$-values.
 - **Hosmer-Lemeshow $\chi^2$ & Brier:** Supports `EqualCount` ($\hat{C}$), `TieAwareQuantile`, and `FixedIntervals` ($\hat{H}$), with $\mathrm{df} = G_{\text{eff}} - 2$ (`InSample`) or $G_{\text{eff}}$ (`OutOfSample`), plus Brier score and Spiegelhalter (1986) calibration $z$-test.
 - **PSI & CSI:** $\mathrm{PSI} = \sum_k (A_k - E_k)\ln(A_k/E_k)$ with configurable zero handling (`Error`, `ClipFloor`, `LaplaceSmooth`), Yurdakul (2018) asymptotic $\chi^2_{K-1}$ test, and exact empirical score-shift attribution $\Delta\bar{S}_j = \sum_k (\hat{A}_{j,k} - \hat{E}_{j,k})\,a_{j,k}$.
 
-### 5. Basel PD Backtesting (Binomial & Vasicek Correlated Default)
+### 3.5 Basel PD Backtesting & Deterministic Bootstrap
 
-For rating grade $(n, d, p)$ with asset correlation $\rho \in (0, 1)$:
-
-- **Exact Binomial:** $p_{\text{binom}}^{(\text{upper})} = I_p(d, n - d + 1)$, Clopper-Pearson confidence intervals, and traffic-light zones (`Green`/`Yellow`/`Red`, default $\alpha_{\text{yellow}} = 0.05$, $\alpha_{\text{red}} = 0.001$).
+- **Exact Binomial & Clopper-Pearson (BCBS WP14, 2005; Tasche, 2008):** Upper-tail $p_{\text{binom}}^{(\text{upper})} = I_p(d, n - d + 1)$, exact Clopper-Pearson bounds, and traffic-light zones (`Green`, `Yellow`, `Red`).
 - **Exact Finite-Sample Vasicek-Binomial Integral (Tasche, 2008):**
   $$p_{\text{vasicek, exact}}^{(\text{upper})}(d; n, p, \rho) = \int_{-\infty}^{\infty} I_{p(z; p, \rho)}(d,\; n - d + 1)\,\phi(z)\,dz, \qquad p(z; p, \rho) = \Phi\!\left(\frac{\Phi^{-1}(p) - \sqrt{\rho}\,z}{\sqrt{1 - \rho}}\right)$$
-  Evaluated via transition-bracketed adaptive 32-point Gauss-Legendre quadrature over $[-37, 37]$, alongside the asymptotic LHP limit and Basel II/III IRB correlation presets (`CorporateIrb`, `SmeIrb`, `RetailOtherIrb`, `ResidentialMortgage`, `QualifyingRevolvingRetail`, `Fixed`).
-- **Multi-Period Correlated Backtest:** Implements Tasche (2008) §3.3 normal-transform and finite-$n$ bivariate-normal variance statistics across $T$ annual periods.
+  Evaluated via transition-bracketed adaptive 32-point Gauss-Legendre quadrature over $[-37, 37]$, alongside the asymptotic LHP limit, multi-period Tasche (2008) §3.3 tests, and Basel II/III IRB correlation presets (`CorporateIrb`, `SmeIrb`, `RetailOtherIrb`, `ResidentialMortgage`, `QualifyingRevolvingRetail`, `Fixed`).
+- **Bootstrap Confidence Intervals:** `Stratified` and `Unstratified` resampling with `Percentile`, `Basic`, and `BCa` intervals (Hyndman & Fan Type 7 quantiles) for AUROC, Gini, KS, Brier score, Hosmer-Lemeshow $\chi^2$, default rate, and optional PSI.
 
-### 6. Deterministic Parallel Bootstrap
-
-Per-replicate `SplitMix64(seed + r)` $\to$ `Xoshiro256PlusPlus` seeding guarantees thread-count-invariant results across `Stratified` and `Unstratified` resampling with `Percentile`, `Basic`, and `BCa` intervals (Hyndman & Fan Type 7 quantiles) for AUROC, Gini, KS, Brier score, Hosmer-Lemeshow $\chi^2$, default rate, and optional PSI.
-
-### Primary References
+### Academic References
 
 - **BCBS (2005).** *Studies on the Validation of Internal Rating Systems*, Working Paper No. 14, Bank for International Settlements.
 - **BCBS (2006).** *International Convergence of Capital Measurement and Capital Standards: A Revised Framework (Comprehensive Version)*, Bank for International Settlements.
@@ -187,7 +195,7 @@ Per-replicate `SplitMix64(seed + r)` $\to$ `Xoshiro256PlusPlus` seeding guarante
 - **Siddiqi, N. (2017).** *Intelligent Credit Scoring: Building and Implementing Better Credit Risk Scorecards* (2nd ed.). Wiley.
 - **Spiegelhalter, D. J. (1986).** Probabilistic prediction in patient management and clinical trials. *Statistics in Medicine*, 5(5), 421–433.
 - **Stephens, M. A. (1970).** Use of the Kolmogorov-Smirnov, Cramér-von Mises and related statistics without extensive tables. *JRSS B*, 32(1), 115–122.
-- **Sun, X., & Xu, W. (2014).** Fast implementation of DeLong's algorithm for comparing the areas under correlated ROC curves. *IEEE Signal Processing Letters*, 21(11), 1389–1393.
+- **Sun, X., & Xu, W. (2014).** Fast implementation of DeLong's algorithm for comparing the areas under correlated receiver operating characteristic curves. *IEEE Signal Processing Letters*, 21(11), 1389–1393.
 - **Tasche, D. (2008).** Validation of internal rating systems and PD estimates. In *The Analytics of Risk Model Validation* (pp. 169–196). Academic Press.
 - **Thomas, L. C., Crook, J. N., & Edelman, D. B. (2017).** *Credit Scoring and Its Applications* (2nd ed.). SIAM.
 - **Vasicek, O. A. (2002).** The distribution of loan portfolio value. *Risk*, 15(12), 160–162.
@@ -195,7 +203,7 @@ Per-replicate `SplitMix64(seed + r)` $\to$ `Xoshiro256PlusPlus` seeding guarante
 
 ---
 
-## Quick Start
+## 4. Quick Start
 
 ### Build from Source (Zero External Dependencies)
 
@@ -203,7 +211,7 @@ Per-replicate `SplitMix64(seed + r)` $\to$ `Xoshiro256PlusPlus` seeding guarante
 cargo build --release
 ```
 
-### CLI Commands (`target/release/creditscore`)
+### CLI Commands (`creditscore`)
 
 ```bash
 # 1. Self-contained synthetic portfolio demo
@@ -218,12 +226,12 @@ cargo build --release
   --bootstrap-reps 200 \
   --output report.json
 
-# 3. Full numerical parity JSON bundle (for cross-engine comparison)
+# 3. Full numerical parity JSON bundle
 ./target/release/creditscore parity \
   --input benchmarks/data/parity.csv \
   --output parity_out.json
 
-# 4. Cold + warm end-to-end timing benchmark
+# 4. Cold + warm end-to-end benchmark timings
 ./target/release/creditscore bench \
   --input benchmarks/data/scale.csv \
   --runs 3 \
@@ -283,128 +291,65 @@ fn main() -> creditscore_core::Result<()> {
 }
 ```
 
----
+### Foreign Wrappers & Reproducible Examples
 
-## Foreign Language Wrappers (Python, R & Stata)
-
-All three wrappers invoke the compiled pure-Rust binary (`cargo build --release` $\to$ `creditscore`, from crate `creditscore-cli`) with **zero extra Rust crates** and zero FFI/PyO3/extendr build chains. Each wrapper auto-discovers the binary via explicit argument, `CREDITSCORE_BIN`, `$CARGO_TARGET_DIR/{release,debug}/creditscore`, repo-local `target/{release,debug}/creditscore`, or `PATH`.
-
-### Python ([`wrappers/python/creditscore_py.py`](wrappers/python/creditscore_py.py))
-
-Requires only the Python standard library and `numpy` (optional `pandas.DataFrame` inputs are accepted automatically). Automatically marshals `X`/`y` via temporary CSV/JSON, returns NumPy arrays (`coefficients`, `params`, `std_errors`, `z_stats`, `p_values`, `feature_iv`, `cutpoints`, backtest grade arrays), and provides vectorized `.transform_woe()`, `.score()`, and `.predict_pd()`.
-
-```python
-import sys
-sys.path.insert(0, "wrappers/python")
-import numpy as np
-from creditscore_py import estimate, estimate_csv
-
-# Fit from NumPy arrays or a pandas DataFrame (NaN values are binned automatically)
-fit = estimate(
-    X, y,
-    feature_names=["fico_score", "dti_ratio", "ltv_ratio"],
-    l2_lambda=1.0,
-    bootstrap_reps=200,
-)
-print(fit.summary())
-pds = fit.predict_pd(X_test)      # NumPy float64 calibrated PDs
-scores = fit.score(X_test)        # NumPy float64 exact PDO scores
-
-# Or score a large CSV directly with zero Python serialization overhead
-fit_csv = estimate_csv("benchmarks/data/parity.csv", target="default")
-```
-
-Run the bundled doctests or standalone example:
-
-```bash
-python3 wrappers/python/creditscore_py.py --doctest
-python3 wrappers/python/creditscore_py.py
-```
-
-### R ([`wrappers/r/creditscore.R`](wrappers/r/creditscore.R))
-
-Uses `data.table::fwrite` for lossless CSV marshaling (with automatic `utils::write.csv` fallback) and a built-in zero-dependency base-R JSON parser (no `jsonlite` required). Returns a tidy S3 `"creditscore_fit"` list containing `summary`, `coefficients`, `bins`, `hosmer_lemeshow`, `backtest`, and `bootstrap` `data.frame`s, plus `print()` and vectorized `predict(..., type = "pd" | "score" | "rounded_score" | "woe")`.
-
-```r
-source("wrappers/r/creditscore.R")
-
-# Formula interface or data.frame/CSV interface
-fit <- creditscore(default ~ fico_score + dti_ratio + ltv_ratio,
-                   data = loans_df, lambda = 1.0, bootstrap_reps = 200)
-print(fit)
-fit$coefficients      # tidy data.frame of WoE logistic betas, SEs, z, p, IV, bins
-fit$bins              # tidy WoE & PDO scorecard table per feature
-fit$backtest          # tidy Basel binomial & Vasicek grade backtest table
-pds <- predict(fit, newdata = loans_df, type = "pd")
-```
-
-### Stata ([`wrappers/stata/creditscore.ado`](wrappers/stata/creditscore.ado))
-
-Pure Stata + built-in Mata `.ado` command (zero SSC packages). Exports the estimation sample to a temporary CSV (`export delimited`, preserving Stata missing values `.` for Rust's dedicated missing bin), invokes `creditscore` via `shell`, parses JSON in native Mata, posts full estimation results to `e()` (including `e(b)`, `e(se)`, `e(z)`, `e(p_val)`, `e(iv)`, `e(n_bins)`, `e(hl_table)`, `e(backtest)`, `e(auroc)`, `e(gini)`, `e(ks)`, `e(hl_chi2)`, `e(brier)`, `e(psi)`, `e(ll)`, `e(r2_p)`, `e(total_iv)`, and bootstrap CIs) plus headline scalars and `r(table)` in `r()`, and optionally generates exact PDO scores (`genscore()`) and calibrated PDs (`genpd()`).
-
-```stata
-adopath ++ "wrappers/stata"
-
-creditscore default fico_score dti_ratio ltv_ratio, ///
-    lambda(1.0) maxbins(6) bootstrap(200) genscore(pdo_score) genpd(pd_hat)
-
-display "AUROC = " e(auroc) " | Gini = " e(gini) " | KS = " e(ks) " | Total IV = " r(total_iv)
-matrix list e(b)
-matrix list e(backtest)
-```
+Zero-extra-crate wrappers invoke the compiled `creditscore` binary directly with no FFI toolchains:
+- **Python:** [`wrappers/python/creditscore_py.py`](wrappers/python/creditscore_py.py) (`python3 wrappers/python/creditscore_py.py --doctest`)
+- **R:** [`wrappers/r/creditscore.R`](wrappers/r/creditscore.R) (`source("wrappers/r/creditscore.R")`)
+- **Stata:** [`wrappers/stata/creditscore.ado`](wrappers/stata/creditscore.ado) (`adopath ++ "wrappers/stata"`)
+- **Empirical & Monte Carlo replications:** `cargo run --release --example phd_replication` ([`examples/phd_replication.rs`](examples/phd_replication.rs)) and `python3 examples/real_data_analysis.py` ([`examples/real_data_analysis.py`](examples/real_data_analysis.py)).
 
 ---
 
-## Numerical Parity & Verification
+## 5. Numerical Parity & Verification
 
-Target parity tolerance is **`1e-9`** across WoE/IV, logistic $\hat{\boldsymbol{\beta}}$, standard errors, covariances, AUROC/Gini/DeLong SE, KS, Hosmer-Lemeshow $\chi^2$, Brier score, PSI, Basel binomial/Vasicek $p$-values, and PDO scorecard points.
+The cross-engine parity tolerance target is **`1e-9`** across WoE/IV, logistic $\hat{\boldsymbol{\beta}}$, standard errors, covariances, AUROC/Gini/DeLong SE, KS, Hosmer-Lemeshow $\chi^2$, Brier score, PSI, Basel binomial/Vasicek $p$-values, and PDO scorecard points.
 
-### Cross-Engine Parity Summary
+### Cross-Engine Parity Summary (`benchmarks/results.json`)
 
-| Comparison | Dataset | Scope | `max_abs_diff` | Largest Diff Field | Status |
+| Comparison | Dataset | Scope (13 headline metrics) | `max_abs_diff` | Largest Diff Field | Status |
 |---|---|---|---:|---|---|
-| Rust vs Python (`ms5` / `m4`) | `parity.csv` | 13 core metrics (`results.json`) | `2.31e-14` | `hosmer_lemeshow_chi2` | **PASS** |
-| Rust vs Python (`ms5` / `m4`) | `scale.csv` | 13 core metrics (`results.json`) | `4.62e-14` | `hosmer_lemeshow_chi2` | **PASS** |
-| Rust vs R 4.6.2 (`m5`) | `parity.csv` | 13 core metrics (`results.json`) | `1.14e-11` | `log_likelihood` | **PASS** |
-| Rust vs R 4.6.2 (`m5`) | `scale.csv` | 13 core metrics (`results.json`) | `2.18e-10` | `log_likelihood` | **PASS** |
-| Rust vs StataNow 19.5 SE (`mm4`) | `parity.csv` | 13 core metrics (`results.json`) | `2.49e-14` | `hosmer_lemeshow_chi2` | **PASS** |
-| Rust vs StataNow 19.5 SE (`mm4`) | `scale.csv` | 13 core metrics (`results.json`) | `2.13e-14` | `hosmer_lemeshow_chi2` | **PASS** |
-| Cross-host Rust (`ms5` 18T vs `m5`/`m4`/`mm4` 10T) | `scale.csv` | 13 core metrics (`results.json`) | `2.22e-16` | `intercept` | **PASS** |
-| Rust vs Python (deep suite) | `parity.csv` | 94 checks (`parity_summary.json`) | `8.73e-12` | `raw_logistic_l2_z_stats` | **PASS (94/94)** |
-| Rust vs Python (deep suite) | `scale.csv` | 94 checks (`parity_summary.json`) | `4.87e-10` | `raw_logistic_l2_z_stats` | **PASS (94/94)** |
+| Rust (`rust_parity`) vs Python (`python_ms5` / `python_m4`) | `parity.csv` | 13 core metrics (`results.json`) | `4.55e-13` | `log_likelihood` | **PASS** |
+| Rust (`rust_ms5`) vs Python (`python_ms5` / `python_m4`) | `scale.csv` | 13 core metrics (`results.json`) | `4.62e-14` | `hosmer_lemeshow_chi2` | **PASS** |
+| Rust (`rust_parity`) vs R 4.6.2 (`r_m5`) | `parity.csv` | 13 core metrics (`results.json`) | `1.18e-11` | `log_likelihood` | **PASS** |
+| Rust (`rust_ms5`) vs R 4.6.2 (`r_m5`) | `scale.csv` | 13 core metrics (`results.json`) | `2.18e-10` | `log_likelihood` | **PASS** |
+| Rust (`rust_parity`) vs StataNow 19.5 SE (`stata_mm4`) | `parity.csv` | 13 core metrics (`results.json`) | `4.55e-13` | `log_likelihood` | **PASS** |
+| Rust (`rust_ms5`) vs StataNow 19.5 SE (`stata_mm4`) | `scale.csv` | 13 core metrics (`results.json`) | `2.13e-14` | `hosmer_lemeshow_chi2` | **PASS** |
+| Cross-host Rust (`rust_ms5` 18T vs `rust_m5`/`rust_m4`/`rust_mm4` 10T) | `scale.csv` | 13 core metrics (`results.json`) | `0.00e+00` | — (bit-for-bit identical) | **PASS** |
 
-Additional native package cross-checks recorded in `benchmarks/results.json`:
-- **R `stats::glm.fit(binomial)` raw MLE vs Rust `raw_logistic_mle` (`parity.csv`):** intercept `7.28e-14`, coefficients `7.99e-15`, log-likelihood `4.55e-12`, deviance `9.10e-12`.
-- **R reference backtest ($n=1{,}000, d=25, \mathrm{PD}=0.02, \rho=0.12$):** exact binomial, Clopper-Pearson, exact/asymptotic Vasicek $p$-values, and worst-case default rates all agree to $\le 7.77 \times 10^{-16}$.
-- **StataNow built-in checks (`parity.csv`):** `roctab` AUROC `4.06e-10`, DeLong SE `2.60e-18`, `ksmirnov` $D$ `0.00e+00`, reference binomial upper-tail `2.22e-16`, exact Vasicek upper-tail `6.66e-16`.
-- **Cross-host bootstrap determinism:** `rust_ms5` (18 threads), `rust_m5` (10T), `rust_m4` (10T), and `rust_mm4` (10T) produce bit-for-bit identical 95% bootstrap AUROC CIs (`[0.8618906693318086, 0.8656066991129134]`).
+Additional native package cross-checks recorded in [`benchmarks/results.json`](benchmarks/results.json):
+- **R `stats::glm.fit(binomial)` raw MLE vs `rust_parity.raw_logistic_mle` (`parity.csv`):** intercept `7.28e-14`, coefficients `7.99e-15`, log-likelihood `4.55e-12`, deviance `9.09e-12`.
+- **R reference backtest ($n=1{,}000, d=25, \mathrm{PD}=0.02, \rho=0.12$):** exact binomial, Clopper-Pearson, exact/asymptotic Vasicek $p$-values, and worst-case default rates agree to $\le 7.77 \times 10^{-16}$.
+- **StataNow built-in checks (`parity.csv`):** `roctab` AUROC `4.06e-10`, DeLong SE `2.60e-18`, `ksmirnov` $D$ `0.00e+00`, `logit` WoE MLE log-likelihood vs R `glm.fit` `1.05e-11`, reference binomial upper-tail `2.22e-16`, exact Vasicek upper-tail `6.66e-16`.
+- **Deep 94-check Python parity suite ([`benchmarks/parity_summary.json`](benchmarks/parity_summary.json)):** `94 / 94` checks pass on `parity.csv` (`max_abs_diff = 8.73e-12`) and `94 / 94` pass on `scale.csv` (`max_abs_diff = 4.87e-10`).
+- **Cross-host bootstrap determinism (`results.json`):** `rust_ms5` (18T), `rust_m5` (10T), `rust_m4` (10T), and `rust_mm4` (10T) produce bit-for-bit identical 95% bootstrap AUROC CIs (`[0.862349128226186, 0.8658057880592646]`).
 
-### Running the Local Ship Gate
+### Running the Local Verification Gate
 
 ```bash
 bash scripts/verify.sh
 ```
 
-`scripts/verify.sh` enforces four strictly local gates (zero GitHub-hosted CI):
-1. Verifies zero `.github/workflows/` files exist.
+[`scripts/verify.sh`](scripts/verify.sh) runs four local gates (zero GitHub-hosted CI):
+1. Confirms zero `.github/workflows/` files exist.
 2. `cargo fmt --all -- --check`
 3. `cargo clippy --workspace --all-targets -- -D warnings`
-4. `cargo test --workspace --release` (**59 / 59** tests: 6 CLI + 12 `core_rigor` + 41 `integration_tests`).
+4. `cargo test --workspace --release`
 
 ---
 
-## Honest Limitations & Engineering Notes
+## 6. Honest Limitations & Engineering Notes
 
-- **Where Rust wins most vs. where gaps narrow:** The largest speedups occur in compute-bound algorithmic loops: finite-sample Vasicek quadrature vs Python's `scipy.integrate.quad` (`131.10x`), WoE matrix transforms (`41.45x–53.11x`), exact DP monotonic binning (`24.23x–89.35x`), L2 logistic fitting vs R/Stata (`43.80x–68.77x`), and parallel bootstrap (`13.90x–59.42x`). By contrast, pure-`std` single-threaded CSV parsing takes `68.84 ms` on `scale.csv` versus Python's C-accelerated reader (`21.37 ms`), narrowing cold end-to-end speedup on `ms5` from `15.22x` (warm compute) to `7.52x` (cold E2E). Already-fast vector operations like 50/50 PSI (`5.45 ms` Python, `9.00 ms` R) show smaller margins (`3.07x–4.11x`).
-- **Single-core vs. multi-core scaling:** Comparing `ms5` (18 threads: `99.33 ms`) against `m5` (10 threads: `175.37 ms`), scaling is strongest in embarrassingly parallel stages (bootstrap `50.36` vs `98.57 ms`, binning `8.49` vs `14.69 ms`). Inherently sequential stages (global sort for AUROC/KS/HL, PSI, and single-grade backtest quadrature) scale primarily with single-core IPC and cache bandwidth.
-- **Benchmark scope caveats:**
-  - `benchmarks/data/{parity,scale}.csv` are deterministically generated micro-datasets calibrated to real US SBA 7(a) aggregate moments (`docs/DATA_PROVENANCE.md`), not raw loan-level SBA FOIA microdata.
-  - `rust_b1` (Linux x86_64) was not measured (`null`) in `benchmarks/results.json`.
-  - `stata_mm4` ran 2 warm iterations instead of 3 on `scale.csv` to remain inside the 60s batch timeout.
-- **Modeling & algorithmic edge cases:**
-  - Default `max_prebins = Some(64)` bounds DP runtime to $O(K_{\max} \cdot 64^2 \log 64)$ per feature; pass `max_prebins = None` (CLI `--max-prebins 0`) for exact optimization over all $U$ unique values at $O(K_{\max} U^2 \log U)$ cost.
-  - Unregularized logistic regression (`l2_lambda = 0.0`) on completely or quasi-completely separated data intentionally returns `CreditscoreError::ConvergenceFailure` or `SingularMatrix` rather than silently emitting divergent coefficients.
-  - `creditscore-core` uses an in-memory dense row-major `f64` design matrix ($O(Nd)$), tailored for structured tabular banking portfolios rather than ultra-sparse high-dimensional text/click matrices; categorical features must be numerically encoded (or target/WoE-mapped externally) prior to continuous monotonic binning.
+- **Where Rust wins most vs. I/O & vector margins:** The largest gains appear in compute-intensive algorithmic loops: finite-sample Vasicek quadrature vs Python's `scipy.integrate.quad` (`132.56x` on `ms5`), WoE matrix transforms (`51.69x`), exact DP monotonic binning (`51.19x` on `ms5`, `133.29x` on `mm4`), L2 logistic fitting vs R and StataNow (`87.11x` on `m5`, `137.12x` on `mm4`), and parallel bootstrap (`33.88x–173.87x`). Conversely, single-threaded pure-`std` CSV parsing takes `59.03 ms` on `scale.csv` vs Python's C-backed parser (`18.19 ms`), narrowing `ms5` cold end-to-end speedup from `31.73x` (warm compute) to `13.86x` (cold E2E). Fast vectorized stages such as 50/50 PSI (`5.43 ms` Python, `9.00 ms` R) show smaller margins (`4.30x–6.00x`).
+- **Single-core vs. multi-core scaling:** On `scale.csv`, 1-thread to multi-thread speedups are `8.02x` on `ms5` (`374.91 ms` $\to$ `46.76 ms` at 18T), `4.45x` on `m5` (`390.42 ms` $\to$ `87.66 ms` at 10T), `3.98x` on `m4` (`430.02 ms` $\to$ `108.01 ms` at 10T), and `3.60x` on `mm4` (`436.93 ms` $\to$ `121.33 ms` at 10T). Embarrassingly parallel stages (bootstrap and per-feature DP binning) scale strongly, whereas global sorts (AUROC/KS/HL), PSI, and single-grade quadrature remain single-core bound.
+- **Benchmark coverage caveats:**
+  - `benchmarks/data/parity.csv` and `benchmarks/data/scale.csv` are deterministically generated micro-datasets calibrated to real US SBA 7(a) aggregate moments ([`docs/DATA_PROVENANCE.md`](docs/DATA_PROVENANCE.md)), because `$REAL_DATA_DIR/sba_status_real.csv` stores aggregate totals rather than loan-level records. (Real institution-level microdata validation on FDIC Call Reports is documented separately in [`docs/EMPIRICAL_RESULTS.md`](docs/EMPIRICAL_RESULTS.md).)
+  - `rust_b1` is `null` in [`benchmarks/results.json`](benchmarks/results.json) (not measured).
+  - `stata_mm4` capped `scale.csv` at 2 warm iterations (`scale_note`) to fit within the 60s batch timeout.
+- **Known algorithmic edge cases:**
+  - Default `max_prebins = Some(64)` bounds DP binning time to $O(K_{\max} \cdot 64^2 \log 64)$ per feature; pass `max_prebins = None` (`--max-prebins 0` in the CLI) for exact optimization over all $U$ unique values at $O(K_{\max} U^2 \log U)$ cost.
+  - Unregularized logistic regression (`l2_lambda = 0.0`) on completely or quasi-completely separated data intentionally returns `CreditscoreError::ConvergenceFailure` or `SingularMatrix` rather than emitting divergent coefficients.
+  - `creditscore-core` stores a dense row-major `f64` design matrix ($O(Nd)$ memory), designed for structured banking portfolios rather than sparse high-dimensional text/click matrices; categorical characteristics must be numerically encoded prior to continuous monotonic binning.
 
 ---
 

@@ -6,7 +6,9 @@
 use std::thread;
 
 use crate::error::{CreditscoreError, Result};
-use crate::linalg::{f64_to_ord_u64, kahan_sum, ord_u64_to_f64, stable_radix_sort_u64_u8, Matrix};
+use crate::linalg::{
+    f64_to_ord_u64, kahan_sum, ord_u64_to_f64, stable_radix_sort_u64_u8_with_scratch, Matrix,
+};
 
 /// Monotonicity constraint on WoE across ordered numeric bins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -998,6 +1000,27 @@ fn finite_cov_sign_unique(unique_bins: &[PreBin], n_fin: usize, fin_bads: usize)
     cov_s + cov_c
 }
 
+/// Reusable per-worker scratch workspace for zero-allocation feature fitting in `fit_all`.
+struct BinningWorkspace {
+    finite_keys: Vec<u64>,
+    finite_ys: Vec<u8>,
+    keys_buf: Vec<u64>,
+    tags_buf: Vec<u8>,
+    unique_bins: Vec<PreBin>,
+}
+
+impl BinningWorkspace {
+    fn with_capacity(n: usize) -> Self {
+        Self {
+            finite_keys: Vec::with_capacity(n),
+            finite_ys: Vec::with_capacity(n),
+            keys_buf: Vec::with_capacity(n),
+            tags_buf: Vec::with_capacity(n),
+            unique_bins: Vec::new(),
+        }
+    }
+}
+
 /// Exact dynamic-programming optimal monotonic WoE/IV binner.
 #[derive(Debug, Clone)]
 pub struct OptimalBinner {
@@ -1065,16 +1088,30 @@ impl OptimalBinner {
 
     /// Fit exact optimal monotonic WoE binning for a single feature vector `x` and binary targets `y`.
     pub fn fit(&self, feature_name: &str, x: &[f64], y: &[u8]) -> Result<BinningResult> {
-        if x.is_empty() {
+        let mut ws = BinningWorkspace::with_capacity(x.len());
+        self.fit_strided_with_workspace(feature_name, x, 1, 0, x.len(), y, &mut ws)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fit_strided_with_workspace(
+        &self,
+        feature_name: &str,
+        data: &[f64],
+        stride: usize,
+        col_offset: usize,
+        n_rows: usize,
+        y: &[u8],
+        ws: &mut BinningWorkspace,
+    ) -> Result<BinningResult> {
+        if n_rows == 0 {
             return Err(CreditscoreError::EmptyInput {
                 context: format!("OptimalBinner::fit({feature_name})"),
             });
         }
-        if x.len() != y.len() {
+        if n_rows != y.len() {
             return Err(CreditscoreError::DimensionMismatch {
                 detail: format!(
-                    "feature `{feature_name}` length {} != target length {}",
-                    x.len(),
+                    "feature `{feature_name}` length {n_rows} != target length {}",
                     y.len()
                 ),
             });
@@ -1084,33 +1121,63 @@ impl OptimalBinner {
         let mut total_bads = 0usize;
         let mut miss_goods = 0usize;
         let mut miss_bads = 0usize;
-        let mut finite_keys: Vec<u64> = Vec::with_capacity(x.len());
-        let mut finite_ys: Vec<u8> = Vec::with_capacity(x.len());
+        ws.finite_keys.clear();
+        ws.finite_ys.clear();
 
-        for (i, (&xi, &yi)) in x.iter().zip(y.iter()).enumerate() {
-            if yi > 1 {
-                return Err(CreditscoreError::DegenerateTarget {
-                    detail: format!("target[{i}] = {yi} is outside {{0, 1}}"),
-                });
-            }
-            if yi == 0 {
-                total_goods += 1;
-            } else {
-                total_bads += 1;
-            }
-            if xi.is_nan() {
-                if yi == 0 {
-                    miss_goods += 1;
-                } else {
-                    miss_bads += 1;
+        if stride == 1 && col_offset == 0 {
+            for (i, (&xi, &yi)) in data[..n_rows].iter().zip(y.iter()).enumerate() {
+                if yi > 1 {
+                    return Err(CreditscoreError::DegenerateTarget {
+                        detail: format!("target[{i}] = {yi} is outside {{0, 1}}"),
+                    });
                 }
-            } else if xi.is_infinite() {
-                return Err(CreditscoreError::NonFiniteValue {
-                    context: format!("OptimalBinner::fit({feature_name}) at row {i}"),
-                });
-            } else {
-                finite_keys.push(f64_to_ord_u64(xi));
-                finite_ys.push(yi);
+                if yi == 0 {
+                    total_goods += 1;
+                } else {
+                    total_bads += 1;
+                }
+                if xi.is_nan() {
+                    if yi == 0 {
+                        miss_goods += 1;
+                    } else {
+                        miss_bads += 1;
+                    }
+                } else if xi.is_infinite() {
+                    return Err(CreditscoreError::NonFiniteValue {
+                        context: format!("OptimalBinner::fit({feature_name}) at row {i}"),
+                    });
+                } else {
+                    ws.finite_keys.push(f64_to_ord_u64(xi));
+                    ws.finite_ys.push(yi);
+                }
+            }
+        } else {
+            for (i, &yi) in y.iter().enumerate() {
+                let xi = data[i * stride + col_offset];
+                if yi > 1 {
+                    return Err(CreditscoreError::DegenerateTarget {
+                        detail: format!("target[{i}] = {yi} is outside {{0, 1}}"),
+                    });
+                }
+                if yi == 0 {
+                    total_goods += 1;
+                } else {
+                    total_bads += 1;
+                }
+                if xi.is_nan() {
+                    if yi == 0 {
+                        miss_goods += 1;
+                    } else {
+                        miss_bads += 1;
+                    }
+                } else if xi.is_infinite() {
+                    return Err(CreditscoreError::NonFiniteValue {
+                        context: format!("OptimalBinner::fit({feature_name}) at row {i}"),
+                    });
+                } else {
+                    ws.finite_keys.push(f64_to_ord_u64(xi));
+                    ws.finite_ys.push(yi);
+                }
             }
         }
 
@@ -1122,7 +1189,7 @@ impl OptimalBinner {
             });
         }
 
-        let n_fin = finite_keys.len();
+        let n_fin = ws.finite_keys.len();
         if n_fin == 0 {
             return Err(CreditscoreError::InfeasibleBinning {
                 feature: feature_name.to_string(),
@@ -1130,17 +1197,22 @@ impl OptimalBinner {
             });
         }
 
-        // Step 1: O(N) radix-sort finite observations ascending into unique tie-collapsed pre-bins.
-        stable_radix_sort_u64_u8(&mut finite_keys, &mut finite_ys);
+        // Step 1: O(N) single-pass-histogram radix-sort using reusable worker scratch buffers.
+        stable_radix_sort_u64_u8_with_scratch(
+            &mut ws.finite_keys,
+            &mut ws.finite_ys,
+            &mut ws.keys_buf,
+            &mut ws.tags_buf,
+        );
 
-        let mut unique_bins: Vec<PreBin> = Vec::new();
+        ws.unique_bins.clear();
         let mut idx = 0usize;
         while idx < n_fin {
-            let k = finite_keys[idx];
+            let k = ws.finite_keys[idx];
             let mut g_cnt = 0usize;
             let mut b_cnt = 0usize;
-            while idx < n_fin && finite_keys[idx] == k {
-                if finite_ys[idx] == 0 {
+            while idx < n_fin && ws.finite_keys[idx] == k {
+                if ws.finite_ys[idx] == 0 {
                     g_cnt += 1;
                 } else {
                     b_cnt += 1;
@@ -1148,7 +1220,7 @@ impl OptimalBinner {
                 idx += 1;
             }
             let xv = ord_u64_to_f64(k);
-            unique_bins.push(PreBin {
+            ws.unique_bins.push(PreBin {
                 u_min: xv,
                 u_max: xv,
                 goods: g_cnt,
@@ -1157,17 +1229,17 @@ impl OptimalBinner {
         }
 
         let fin_bads = total_bads - miss_bads;
-        let lazy_cov_xy = finite_cov_sign_unique(&unique_bins, n_fin, fin_bads);
+        let lazy_cov_xy = finite_cov_sign_unique(&ws.unique_bins, n_fin, fin_bads);
 
         // Step 2: Tie-aware quantile pre-binning if unique support exceeds max_prebins.
         let prebins: Vec<PreBin> = match self.config.max_prebins {
-            Some(m_max) if unique_bins.len() > m_max => {
+            Some(m_max) if ws.unique_bins.len() > m_max => {
                 let mut merged = Vec::with_capacity(m_max);
                 let mut m_idx = 1usize;
                 let mut cum_n = 0usize;
                 let mut cur: Option<PreBin> = None;
 
-                for (u_idx, ub) in unique_bins.iter().enumerate() {
+                for (u_idx, ub) in ws.unique_bins.iter().enumerate() {
                     let u_n = ub.goods + ub.bads;
                     cum_n += u_n;
                     match cur {
@@ -1179,7 +1251,7 @@ impl OptimalBinner {
                         }
                     }
 
-                    let is_last = u_idx + 1 == unique_bins.len();
+                    let is_last = u_idx + 1 == ws.unique_bins.len();
                     if !is_last && m_idx < m_max {
                         let threshold = (m_idx * n_fin).div_ceil(m_max);
                         if cum_n >= threshold {
@@ -1197,7 +1269,7 @@ impl OptimalBinner {
                 }
                 merged
             }
-            _ => unique_bins,
+            _ => ws.unique_bins.clone(),
         };
 
         let m = prebins.len();
@@ -1434,7 +1506,7 @@ impl OptimalBinner {
             bins,
             missing_bin,
             total_iv,
-            n_obs: x.len(),
+            n_obs: n_rows,
             n_goods: total_goods,
             n_bads: total_bads,
             n_prebins: m,
@@ -1475,23 +1547,6 @@ impl OptimalBinner {
             });
         }
 
-        // Cache-tiled transpose from row-major (n x p) into a single flat column-major Vec<f64> (p * n).
-        let src = x.as_slice();
-        let mut col_major = vec![0.0_f64; n * p];
-        const TILE: usize = 64;
-        for r0 in (0..n).step_by(TILE) {
-            let r_end = (r0 + TILE).min(n);
-            for c0 in (0..p).step_by(TILE) {
-                let c_end = (c0 + TILE).min(p);
-                for r in r0..r_end {
-                    let src_row = &src[r * p..r * p + c_end];
-                    for (c, &val) in src_row.iter().enumerate().skip(c0) {
-                        col_major[c * n + r] = val;
-                    }
-                }
-            }
-        }
-
         let n_threads = if self.config.n_threads == 0 {
             thread::available_parallelism()
                 .map(|t| t.get())
@@ -1502,48 +1557,130 @@ impl OptimalBinner {
         .min(p)
         .max(1);
 
+        // Read columns directly with stride `p` (zero 30 MB col-major transpose allocation)
+        // when `p <= 32`, or use cache-tiled transpose when `p` is wide.
+        let src = x.as_slice();
         if n_threads == 1 || p == 1 {
+            let mut ws = BinningWorkspace::with_capacity(n);
             let mut results = Vec::with_capacity(p);
-            for (col, name) in feature_names.iter().enumerate() {
-                let col_slice = &col_major[col * n..(col + 1) * n];
-                results.push(self.fit(name, col_slice, y)?);
+            if p <= 32 {
+                for (col, name) in feature_names.iter().enumerate() {
+                    results
+                        .push(self.fit_strided_with_workspace(name, src, p, col, n, y, &mut ws)?);
+                }
+            } else {
+                let mut col_major = vec![0.0_f64; n * p];
+                const TILE: usize = 64;
+                for r0 in (0..n).step_by(TILE) {
+                    let r_end = (r0 + TILE).min(n);
+                    for c0 in (0..p).step_by(TILE) {
+                        let c_end = (c0 + TILE).min(p);
+                        for r in r0..r_end {
+                            let src_row = &src[r * p..r * p + c_end];
+                            for (c, &val) in src_row.iter().enumerate().skip(c0) {
+                                col_major[c * n + r] = val;
+                            }
+                        }
+                    }
+                }
+                for (col, name) in feature_names.iter().enumerate() {
+                    let col_slice = &col_major[col * n..(col + 1) * n];
+                    results.push(
+                        self.fit_strided_with_workspace(name, col_slice, 1, 0, n, y, &mut ws)?,
+                    );
+                }
             }
             return Ok(results);
         }
 
         let next_col = AtomicUsize::new(0);
-        let col_major_ref = &col_major;
         let next_col_ref = &next_col;
         let mut worker_outputs: Vec<Result<Vec<(usize, BinningResult)>>> =
             Vec::with_capacity(n_threads);
 
-        thread::scope(|s| {
-            let mut handles = Vec::with_capacity(n_threads);
-            for _ in 0..n_threads {
-                handles.push(s.spawn(move || {
-                    let mut local = Vec::new();
-                    loop {
-                        let col = next_col_ref.fetch_add(1, Ordering::Relaxed);
-                        if col >= p {
-                            break;
+        if p <= 32 {
+            // Zero-copy parallel direct strided extraction + atomic work-stealing across cores.
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_threads);
+                for _ in 0..n_threads {
+                    handles.push(s.spawn(move || {
+                        let mut ws = BinningWorkspace::with_capacity(n);
+                        let mut local = Vec::new();
+                        loop {
+                            let col = next_col_ref.fetch_add(1, Ordering::Relaxed);
+                            if col >= p {
+                                break;
+                            }
+                            let res = self.fit_strided_with_workspace(
+                                &feature_names[col],
+                                src,
+                                p,
+                                col,
+                                n,
+                                y,
+                                &mut ws,
+                            )?;
+                            local.push((col, res));
                         }
-                        let col_slice = &col_major_ref[col * n..(col + 1) * n];
-                        let res = self.fit(&feature_names[col], col_slice, y)?;
-                        local.push((col, res));
-                    }
-                    Ok(local)
-                }));
-            }
-            for h in handles {
-                match h.join() {
-                    Ok(res) => worker_outputs.push(res),
-                    Err(_) => worker_outputs.push(Err(CreditscoreError::InvalidParameter {
-                        name: "n_threads".to_string(),
-                        detail: "worker thread panicked during OptimalBinner::fit_all".to_string(),
-                    })),
+                        Ok(local)
+                    }));
                 }
-            }
-        });
+                for h in handles {
+                    match h.join() {
+                        Ok(res) => worker_outputs.push(res),
+                        Err(_) => worker_outputs.push(Err(CreditscoreError::InvalidParameter {
+                            name: "n_threads".to_string(),
+                            detail: "worker thread panicked during OptimalBinner::fit_all"
+                                .to_string(),
+                        })),
+                    }
+                }
+            });
+        } else {
+            let mut col_major = vec![0.0_f64; n * p];
+            let cols_per_worker = p.div_ceil(n_threads);
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(n_threads);
+                let mut col_start = 0usize;
+                for col_buf in col_major.chunks_mut(cols_per_worker * n) {
+                    let c_lo = col_start;
+                    let c_cnt = col_buf.len() / n;
+                    col_start += c_cnt;
+                    handles.push(s.spawn(move || {
+                        let mut ws = BinningWorkspace::with_capacity(n);
+                        let mut local = Vec::with_capacity(c_cnt);
+                        for offset_c in 0..c_cnt {
+                            let col = c_lo + offset_c;
+                            let dst_col = &mut col_buf[offset_c * n..(offset_c + 1) * n];
+                            for (r, dst) in dst_col.iter_mut().enumerate() {
+                                *dst = src[r * p + col];
+                            }
+                            let res = self.fit_strided_with_workspace(
+                                &feature_names[col],
+                                dst_col,
+                                1,
+                                0,
+                                n,
+                                y,
+                                &mut ws,
+                            )?;
+                            local.push((col, res));
+                        }
+                        Ok(local)
+                    }));
+                }
+                for h in handles {
+                    match h.join() {
+                        Ok(res) => worker_outputs.push(res),
+                        Err(_) => worker_outputs.push(Err(CreditscoreError::InvalidParameter {
+                            name: "n_threads".to_string(),
+                            detail: "worker thread panicked during OptimalBinner::fit_all"
+                                .to_string(),
+                        })),
+                    }
+                }
+            });
+        }
 
         let mut indexed: Vec<(usize, BinningResult)> = Vec::with_capacity(p);
         for w_res in worker_outputs {

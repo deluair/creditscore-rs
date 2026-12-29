@@ -83,7 +83,9 @@ impl Xoshiro256PlusPlus {
         ((self.next_u64() >> 11) as f64) * INV_2_53
     }
 
-    /// Return a uniform `usize` in `[0, upper)` using Lemire's unbiased rejection sampling.
+    /// Return a uniform `usize` in `[0, upper)` using Lemire's divisionless multiply-high
+    /// unbiased rejection sampling (2019).
+    #[inline]
     pub fn gen_range_usize(&mut self, upper: usize) -> Result<usize> {
         if upper == 0 {
             return Err(CreditscoreError::InvalidParameter {
@@ -92,13 +94,37 @@ impl Xoshiro256PlusPlus {
             });
         }
         let bound = upper as u64;
-        let threshold = bound.wrapping_neg() % bound;
-        loop {
-            let r = self.next_u64();
-            if r >= threshold {
-                return Ok((r % bound) as usize);
+        let mut x = self.next_u64();
+        let mut m = (x as u128) * (bound as u128);
+        let mut l = m as u64;
+        if l < bound {
+            let t = bound.wrapping_neg() % bound;
+            while l < t {
+                x = self.next_u64();
+                m = (x as u128) * (bound as u128);
+                l = m as u64;
             }
         }
+        Ok((m >> 64) as usize)
+    }
+
+    /// Divisionless unbiased `u32` range draw in `[0, bound)` given a raw 32-bit uniform `r`,
+    /// falling back to `self.next_u64()` only in the negligible rejection tail (`P < bound / 2^32`).
+    #[inline(always)]
+    pub(crate) fn map_u32_range(&mut self, r: u32, bound: u32) -> usize {
+        debug_assert!(bound > 0);
+        let b64 = bound as u64;
+        let mut m = (r as u64) * b64;
+        let mut l = m as u32;
+        if l < bound {
+            let t = bound.wrapping_neg() % bound;
+            while l < t {
+                let x = self.next_u64() as u32;
+                m = (x as u64) * b64;
+                l = m as u32;
+            }
+        }
+        (m >> 32) as usize
     }
 
     /// Return a standard normal $\mathcal{N}(0, 1)$ variate via Marsaglia's polar method.

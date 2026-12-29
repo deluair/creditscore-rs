@@ -842,44 +842,170 @@ pub fn hosmer_lemeshow(
     hosmer_lemeshow_from_sorted_u64(&keys, &ys, n_groups, sorted_grouping, sample_mode)
 }
 
-/// Compute the Brier score and Spiegelhalter (1986) calibration $z$-test
-/// with zero heap allocations and 128-row blocked 4x-unrolled accumulators.
-pub fn brier_score(probs: &[f64], y: &[u8]) -> Result<BrierResult> {
-    if probs.is_empty() {
-        return Err(CreditscoreError::EmptyInput {
-            context: "metrics::brier_score".to_string(),
-        });
-    }
-    if probs.len() != y.len() {
-        return Err(CreditscoreError::DimensionMismatch {
-            detail: format!(
-                "metrics::brier_score: probs len {} != y len {}",
-                probs.len(),
-                y.len()
-            ),
+/// Streaming two-pass exact AUROC, Gini/AR, DeLong SE/CI, and KS directly over
+/// pre-sorted `(keys, ys)` without allocating a `Vec<TieBlock>` (saves ~6 MB at N=250k).
+fn auroc_and_ks_from_sorted_u64(
+    keys: &[u64],
+    ys: &[u8],
+    n_goods: usize,
+    n_bads: usize,
+    orientation: ScoreOrientation,
+    confidence_level: f64,
+) -> Result<(AurocResult, KsResult)> {
+    if !confidence_level.is_finite() || confidence_level <= 0.0 || confidence_level >= 1.0 {
+        return Err(CreditscoreError::InvalidParameter {
+            name: "confidence_level".to_string(),
+            detail: format!("must be finite and in (0, 1), got {confidence_level}"),
         });
     }
 
+    let n = keys.len();
+    let ng_f = n_goods as f64;
+    let nb_f = n_bads as f64;
+    let inv_ng = 1.0 / ng_f;
+    let inv_nb = 1.0 / nb_f;
+
+    // Pass 1: exact integer 2U concordance and exact tie-block KS simultaneously.
+    let mut c0: u128 = 0;
+    let mut concordant_twice: u128 = 0;
+    let mut cum0 = 0usize;
+    let mut cum1 = 0usize;
+    let mut best_ks = -1.0_f64;
+    let mut best_signed = 0.0_f64;
+    let mut best_f0 = 0.0_f64;
+    let mut best_f1 = 0.0_f64;
+    let mut best_key = 0u64;
+
+    let mut idx = 0usize;
+    while idx < n {
+        let k = keys[idx];
+        let mut m0 = 0usize;
+        let mut m1 = 0usize;
+        while idx < n && keys[idx] == k {
+            if ys[idx] == 0 {
+                m0 += 1;
+            } else {
+                m1 += 1;
+            }
+            idx += 1;
+        }
+        let m0_128 = m0 as u128;
+        let m1_128 = m1 as u128;
+        if m1_128 > 0 {
+            concordant_twice += m1_128 * (2 * c0 + m0_128);
+        }
+        c0 += m0_128;
+
+        cum0 += m0;
+        cum1 += m1;
+        let f0 = (cum0 as f64) * inv_ng;
+        let f1 = (cum1 as f64) * inv_nb;
+        let diff = f0 - f1;
+        let abs_diff = diff.abs();
+        if abs_diff > best_ks {
+            best_ks = abs_diff;
+            best_signed = diff;
+            best_f0 = f0;
+            best_f1 = f1;
+            best_key = k;
+        }
+    }
+
+    let denom: u128 = (n_bads as u128) * (n_goods as u128);
+    let auroc = (concordant_twice as f64) / ((2u128 * denom) as f64);
+    let gini_num: i128 = (concordant_twice as i128) - (denom as i128);
+    let gini = (gini_num as f64) / (denom as f64);
+
+    // Pass 2: exact DeLong variance over tie blocks (zero heap allocations).
+    let (delong_se_auroc, delong_se_gini, ci_lower, ci_upper) = if n_goods >= 2 && n_bads >= 2 {
+        let mut d_cum0 = 0usize;
+        let mut d_cum1 = 0usize;
+        let mut s10_s = 0.0_f64;
+        let mut s10_c = 0.0_f64;
+        let mut s01_s = 0.0_f64;
+        let mut s01_c = 0.0_f64;
+
+        let mut i = 0usize;
+        while i < n {
+            let k = keys[i];
+            let mut m0 = 0usize;
+            let mut m1 = 0usize;
+            while i < n && keys[i] == k {
+                if ys[i] == 0 {
+                    m0 += 1;
+                } else {
+                    m1 += 1;
+                }
+                i += 1;
+            }
+            let cum1_after = d_cum1 + m1;
+            if m1 > 0 {
+                let v10 = ((d_cum0 as f64) + 0.5 * (m0 as f64)) * inv_ng;
+                let diff = v10 - auroc;
+                neumaier_add(&mut s10_s, &mut s10_c, (m1 as f64) * diff * diff);
+            }
+            if m0 > 0 {
+                let v01 = (((n_bads - cum1_after) as f64) + 0.5 * (m1 as f64)) * inv_nb;
+                let diff = v01 - auroc;
+                neumaier_add(&mut s01_s, &mut s01_c, (m0 as f64) * diff * diff);
+            }
+            d_cum0 += m0;
+            d_cum1 = cum1_after;
+        }
+
+        let s10_sq = (s10_s + s10_c) / ((n_bads - 1) as f64);
+        let s01_sq = (s01_s + s01_c) / ((n_goods - 1) as f64);
+        let var_delong = (s10_sq * inv_nb) + (s01_sq * inv_ng);
+        let se_auc = var_delong.max(0.0).sqrt();
+        let se_gini = 2.0 * se_auc;
+        let z = -norm_ppf(0.5 * (1.0 - confidence_level))?;
+        let lo = (auroc - z * se_auc).clamp(0.0, 1.0);
+        let hi = (auroc + z * se_auc).clamp(0.0, 1.0);
+        (Some(se_auc), Some(se_gini), Some(lo), Some(hi))
+    } else {
+        (None, None, None, None)
+    };
+
+    let best_score_eff = ord_u64_to_f64(best_key);
+    let threshold = match orientation {
+        ScoreOrientation::HigherMeansRiskier => best_score_eff,
+        ScoreOrientation::HigherMeansSafer => -best_score_eff,
+    };
+    let n_eff = (ng_f * nb_f) / (ng_f + nb_f);
+    let sqrt_neff = n_eff.sqrt();
+    let p_value_asymptotic = ks_survival(best_ks * sqrt_neff)?;
+    let p_value_stephens = ks_survival(best_ks * (sqrt_neff + 0.12 + 0.11 / sqrt_neff))?;
+
+    Ok((
+        AurocResult {
+            auroc,
+            gini,
+            delong_se_auroc,
+            delong_se_gini,
+            ci_lower,
+            ci_upper,
+            confidence_level,
+            n_goods,
+            n_bads,
+            concordant_twice,
+        },
+        KsResult {
+            ks: best_ks,
+            threshold,
+            signed_diff: best_signed,
+            cdf_good_at_max: best_f0,
+            cdf_bad_at_max: best_f1,
+            p_value_asymptotic,
+            p_value_stephens,
+            n_goods,
+            n_bads,
+        },
+    ))
+}
+
+/// Compute Brier score and Spiegelhalter z-test assuming `probs` and `y` are already validated.
+fn brier_score_unchecked(probs: &[f64], y: &[u8]) -> Result<BrierResult> {
     let n = probs.len();
-    for (i, (&p, &yi)) in probs.iter().zip(y.iter()).enumerate() {
-        if !p.is_finite() {
-            return Err(CreditscoreError::NonFiniteValue {
-                context: format!("metrics::brier_score probs[{i}]"),
-            });
-        }
-        if !(0.0..=1.0).contains(&p) {
-            return Err(CreditscoreError::InvalidParameter {
-                name: "probs".to_string(),
-                detail: format!("probs[{i}] = {p} outside [0, 1]"),
-            });
-        }
-        if yi > 1 {
-            return Err(CreditscoreError::DegenerateTarget {
-                detail: format!("metrics::brier_score target[{i}] = {yi} outside {{0, 1}}"),
-            });
-        }
-    }
-
     const BLOCK: usize = 128;
     let mut sq_s = 0.0_f64;
     let mut sq_c = 0.0_f64;
@@ -974,6 +1100,46 @@ pub fn brier_score(probs: &[f64], y: &[u8]) -> Result<BrierResult> {
         spiegelhalter_p_value: p_val,
         n_obs: n,
     })
+}
+
+/// Compute the Brier score and Spiegelhalter (1986) calibration $z$-test
+/// with zero heap allocations and 128-row blocked 4x-unrolled accumulators.
+pub fn brier_score(probs: &[f64], y: &[u8]) -> Result<BrierResult> {
+    if probs.is_empty() {
+        return Err(CreditscoreError::EmptyInput {
+            context: "metrics::brier_score".to_string(),
+        });
+    }
+    if probs.len() != y.len() {
+        return Err(CreditscoreError::DimensionMismatch {
+            detail: format!(
+                "metrics::brier_score: probs len {} != y len {}",
+                probs.len(),
+                y.len()
+            ),
+        });
+    }
+
+    for (i, (&p, &yi)) in probs.iter().zip(y.iter()).enumerate() {
+        if !p.is_finite() {
+            return Err(CreditscoreError::NonFiniteValue {
+                context: format!("metrics::brier_score probs[{i}]"),
+            });
+        }
+        if !(0.0..=1.0).contains(&p) {
+            return Err(CreditscoreError::InvalidParameter {
+                name: "probs".to_string(),
+                detail: format!("probs[{i}] = {p} outside [0, 1]"),
+            });
+        }
+        if yi > 1 {
+            return Err(CreditscoreError::DegenerateTarget {
+                detail: format!("metrics::brier_score target[{i}] = {yi} outside {{0, 1}}"),
+            });
+        }
+    }
+
+    brier_score_unchecked(probs, y)
 }
 
 /// Compute PSI directly from aligned expected and actual bin counts.
@@ -1168,14 +1334,47 @@ pub fn psi_from_scores(
                     detail: "must be >= 2 when cutpoints is None".to_string(),
                 });
             }
-            let mut sorted = expected_scores.to_vec();
-            sorted.sort_unstable_by(|a, b| a.total_cmp(b));
+            let mut buf = expected_scores.to_vec();
+            let ne = buf.len();
             let mut derived = Vec::with_capacity(n_bins - 1);
-            for b in 1..n_bins {
-                let q = (b as f64) / (n_bins as f64);
-                let val = quantile_type7_sorted(&sorted, q)?;
-                if derived.last().map_or(true, |&prev| val > prev) {
-                    derived.push(val);
+            if n_bins <= 64 && ne > 1 {
+                // O(N) incremental selection for Type-7 quantiles (bit-for-bit identical to sorting).
+                let mut slice_start = 0usize;
+                for b in 1..n_bins {
+                    let q = (b as f64) / (n_bins as f64);
+                    let h = q * ((ne - 1) as f64);
+                    let lo = (h.floor() as usize).min(ne - 1);
+                    let hi = (h.ceil() as usize).min(ne - 1);
+                    let frac = h - (lo as f64);
+                    let local_lo = lo - slice_start;
+                    let (_, lo_val, after) =
+                        buf[slice_start..].select_nth_unstable_by(local_lo, |a, b| a.total_cmp(b));
+                    let v_lo = *lo_val;
+                    let val = if hi == lo {
+                        v_lo
+                    } else {
+                        let v_hi = after.iter().copied().fold(f64::INFINITY, |acc, x| {
+                            if x < acc {
+                                x
+                            } else {
+                                acc
+                            }
+                        });
+                        v_lo + frac * (v_hi - v_lo)
+                    };
+                    slice_start = lo;
+                    if derived.last().map_or(true, |&prev| val > prev) {
+                        derived.push(val);
+                    }
+                }
+            } else {
+                buf.sort_unstable_by(|a, b| a.total_cmp(b));
+                for b in 1..n_bins {
+                    let q = (b as f64) / (n_bins as f64);
+                    let val = quantile_type7_sorted(&buf, q)?;
+                    if derived.last().map_or(true, |&prev| val > prev) {
+                        derived.push(val);
+                    }
                 }
             }
             if derived.is_empty() {
@@ -1400,13 +1599,13 @@ pub fn validate_predictions(
         ScoreOrientation::HigherMeansRiskier,
         "metrics::validate_predictions",
     )?;
-    let blocks = tie_blocks_from_sorted(&keys, &ys);
-    let auroc = auroc_from_blocks(&blocks, n_goods, n_bads, confidence_level)?;
-    let ks = ks_from_blocks(
-        &blocks,
+    let (auroc, ks) = auroc_and_ks_from_sorted_u64(
+        &keys,
+        &ys,
         n_goods,
         n_bads,
         ScoreOrientation::HigherMeansRiskier,
+        confidence_level,
     )?;
     let hosmer_lemeshow = match hl_grouping {
         HlGrouping::FixedIntervals => {
@@ -1427,7 +1626,7 @@ pub fn validate_predictions(
             hl_sample_mode,
         )?,
     };
-    let brier = brier_score(probs, y)?;
+    let brier = brier_score_unchecked(probs, y)?;
 
     Ok(ValidationSummary {
         auroc,

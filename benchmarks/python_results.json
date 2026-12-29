@@ -8,24 +8,24 @@
     "n_bads": 1578,
     "observed_default_rate": 0.1578,
     "runs": 3,
-    "io_load_ms": 3.475415986031294,
+    "io_load_ms": 3.4889999078586698,
     "run_times_ms": [
-      215.8997500082478,
-      212.16266602277756,
-      213.9954169979319
+      214.9650000501424,
+      208.42370798345655,
+      199.0489159943536
     ],
-    "median_ms": 213.9954169979319,
-    "cold_end_to_end_ms": 219.3751659942791,
+    "median_ms": 208.42370798345655,
+    "cold_end_to_end_ms": 218.45399995800108,
     "stage_medians_ms": {
-      "binning_ms": 48.81395795382559,
-      "transform_ms": 1.7205410404130816,
-      "logistic_ms": 13.78458400722593,
-      "scoring_ms": 1.7148329643532634,
-      "validation_ms": 3.5231669899076223,
-      "psi_ms": 0.3214579774066806,
-      "backtest_ms": 108.71854203287512,
-      "bootstrap_ms": 34.55545799806714,
-      "compute_total_ms": 213.9954169979319
+      "binning_ms": 48.50154207088053,
+      "transform_ms": 1.6974579775705934,
+      "logistic_ms": 14.309625024907291,
+      "scoring_ms": 1.735124969854951,
+      "validation_ms": 3.5146670415997505,
+      "psi_ms": 0.31991698779165745,
+      "backtest_ms": 105.85608298424631,
+      "bootstrap_ms": 33.15495897550136,
+      "compute_total_ms": 208.42370798345655
     },
     "estimates": {
       "total_iv_sum": 4.604030302524071,
@@ -60,7 +60,7 @@
       "bootstrap_auroc_ci_lower": 0.8662494781757838,
       "bootstrap_auroc_ci_upper": 0.8834194117554994
     },
-    "peak_rss_mb": 206.0
+    "peak_rss_mb": 206.03125
   },
   "scale": {
     "input": "/Volumes/T7/rust-econ-fleet/repos/creditscore-rs/benchmarks/data/scale.csv",
@@ -69,27 +69,27 @@
     "n_bads": 39359,
     "observed_default_rate": 0.157436,
     "runs": 3,
-    "io_load_ms": 21.371625014580786,
+    "io_load_ms": 18.193500000052154,
     "run_times_ms": [
-      1535.3036250453442,
-      1505.9114159084857,
-      1511.4627920556813
+      1488.5230829240754,
+      1482.9969590064138,
+      1483.9778750902042
     ],
-    "median_ms": 1511.4627920556813,
-    "min_ms": 1505.9114159084857,
-    "max_ms": 1535.3036250453442,
-    "mean_ms": 1517.559277669837,
-    "cold_end_to_end_ms": 1556.675250059925,
+    "median_ms": 1483.9778750902042,
+    "min_ms": 1482.9969590064138,
+    "max_ms": 1488.5230829240754,
+    "mean_ms": 1485.165972340231,
+    "cold_end_to_end_ms": 1506.7165829241276,
     "stage_medians_ms": {
-      "binning_ms": 334.0176660567522,
-      "transform_ms": 40.38841603323817,
-      "logistic_ms": 229.8824170138687,
-      "scoring_ms": 38.97445905022323,
-      "validation_ms": 71.59904192667454,
-      "psi_ms": 5.4460420506075025,
-      "backtest_ms": 94.47141597047448,
-      "bootstrap_ms": 700.1333750085905,
-      "compute_total_ms": 1511.4627920556813
+      "binning_ms": 322.6777920499444,
+      "transform_ms": 39.02770800050348,
+      "logistic_ms": 224.7453749878332,
+      "scoring_ms": 38.915749988518655,
+      "validation_ms": 71.14704104606062,
+      "psi_ms": 5.425416980870068,
+      "backtest_ms": 92.13666699361056,
+      "bootstrap_ms": 689.6759580122307,
+      "compute_total_ms": 1483.9778750902042
     },
     "estimates": {
       "total_iv_sum": 4.406350387022462,
@@ -124,6 +124,7 @@
       "bootstrap_auroc_ci_lower": 0.861985562829955,
       "bootstrap_auroc_ci_upper": 0.8658399184686993
     },
-    "peak_rss_mb": 433.1875
-  }
+    "peak_rss_mb": 416.21875
+  },
+  "scale_ms_median": 1483.9778750902042
 }

@@ -76,6 +76,12 @@ impl Matrix {
         &mut self.data
     }
 
+    /// Consume the matrix and return its backing row-major buffer with zero allocation.
+    #[inline]
+    pub(crate) fn into_vec_internal(self) -> Vec<f64> {
+        self.data
+    }
+
     /// Bounds-checked element read at `(row, col)`.
     pub fn get(&self, row: usize, col: usize) -> Result<f64> {
         if row >= self.nrows || col >= self.ncols {
@@ -128,10 +134,11 @@ impl Matrix {
         Ok(out)
     }
 
-    /// Compute dense matrix product $C = A B$ using compensated inner products.
+    /// Compute dense matrix product $C = A B$ using cache-blocked/tiled kernels
+    /// with 4x-unrolled FMA-friendly accumulators and Neumaier outer block folding.
     ///
-    /// Transposes the right-hand operand so both inner-product slices are stride-1
-    /// contiguous while preserving the exact $t = 0 \dots k-1$ summation order.
+    /// Preserves high numerical accuracy while maximizing L1/L2 cache locality and
+    /// SIMD auto-vectorization for both small and large dense matrices.
     pub fn matmul(&self, rhs: &Matrix) -> Result<Matrix> {
         if self.ncols != rhs.nrows {
             return Err(CreditscoreError::DimensionMismatch {
@@ -148,26 +155,56 @@ impl Matrix {
         if m == 0 || k == 0 || n == 0 {
             return Ok(out);
         }
-        let rhs_t = rhs.transpose()?;
-        for i in 0..m {
-            let a_row = &self.data[i * k..(i + 1) * k];
-            let out_row = &mut out.data[i * n..(i + 1) * n];
-            for (j, out_cell) in out_row.iter_mut().enumerate() {
-                let b_col = &rhs_t.data[j * k..(j + 1) * k];
-                let mut sum = 0.0_f64;
-                let mut comp = 0.0_f64;
-                for (&a_val, &b_val) in a_row.iter().zip(b_col.iter()) {
-                    let prod = a_val * b_val;
-                    let s = sum + prod;
-                    if sum.abs() >= prod.abs() {
-                        comp += (sum - s) + prod;
-                    } else {
-                        comp += (prod - s) + sum;
-                    }
-                    sum = s;
+
+        // Small matrices: direct row-major i-k-j with 4x unrolled AXPY avoids transpose alloc.
+        if m * k * n <= 4096 {
+            for i in 0..m {
+                let a_row = &self.data[i * k..(i + 1) * k];
+                let out_row = &mut out.data[i * n..(i + 1) * n];
+                for (kk, &a_ik) in a_row.iter().enumerate() {
+                    let b_row = &rhs.data[kk * n..(kk + 1) * n];
+                    axpy_f64_unrolled4(out_row, a_ik, b_row);
                 }
-                *out_cell = sum + comp;
             }
+            return Ok(out);
+        }
+
+        // Cache-blocked/tiled i-k-j kernel (BM x BK x BN) with 4x-unrolled FMA-friendly
+        // inner updates and per-tile Neumaier compensation.
+        const BM: usize = 32;
+        const BK: usize = 64;
+        const BN: usize = 64;
+        let mut comp = vec![0.0_f64; m * n];
+        let mut tile_buf = vec![0.0_f64; BM * BN];
+
+        for i0 in (0..m).step_by(BM) {
+            let bm = (i0 + BM).min(m) - i0;
+            for j0 in (0..n).step_by(BN) {
+                let bn = (j0 + BN).min(n) - j0;
+                for k0 in (0..k).step_by(BK) {
+                    let k_end = (k0 + BK).min(k);
+                    tile_buf[..bm * bn].fill(0.0);
+                    for ii in 0..bm {
+                        let a_row = &self.data[(i0 + ii) * k..];
+                        let t_row = &mut tile_buf[ii * bn..(ii + 1) * bn];
+                        for (kk, &a_ik) in a_row.iter().enumerate().take(k_end).skip(k0) {
+                            let b_slice = &rhs.data[kk * n + j0..kk * n + j0 + bn];
+                            axpy_f64_unrolled4(t_row, a_ik, b_slice);
+                        }
+                    }
+                    for ii in 0..bm {
+                        let out_row = &mut out.data[(i0 + ii) * n + j0..(i0 + ii) * n + j0 + bn];
+                        let c_row = &mut comp[(i0 + ii) * n + j0..(i0 + ii) * n + j0 + bn];
+                        let t_row = &tile_buf[ii * bn..(ii + 1) * bn];
+                        for jj in 0..bn {
+                            neumaier_add(&mut out_row[jj], &mut c_row[jj], t_row[jj]);
+                        }
+                    }
+                }
+            }
+        }
+        for (cell, c) in out.data.iter_mut().zip(comp) {
+            *cell += c;
         }
         Ok(out)
     }
@@ -376,10 +413,16 @@ pub(crate) fn ord_u64_to_f64(ord: u64) -> f64 {
     f64::from_bits(ord ^ mask)
 }
 
-/// Stable $O(N)$ 8-bit LSB radix sort on `(keys: Vec<u64>, tags: Vec<u8>)` with
-/// automatic skip-pass optimization for constant key bytes. Falls back to comparison sort
-/// for small inputs (`len < 1024`).
-pub(crate) fn stable_radix_sort_u64_u8(keys: &mut Vec<u64>, tags: &mut Vec<u8>) {
+/// Stable $O(N)$ 8-bit LSB radix sort on `(keys: Vec<u64>, tags: Vec<u8>)` using
+/// caller-owned reusable scratch buffers, a **single-pass** 8-byte histogram, and
+/// automatic skip-pass optimization for constant key bytes. Falls back to comparison
+/// sort for small inputs (`len < 1024`).
+pub(crate) fn stable_radix_sort_u64_u8_with_scratch(
+    keys: &mut Vec<u64>,
+    tags: &mut Vec<u8>,
+    keys_buf: &mut Vec<u64>,
+    tags_buf: &mut Vec<u8>,
+) {
     debug_assert_eq!(keys.len(), tags.len());
     let n = keys.len();
     if n <= 1 {
@@ -395,44 +438,102 @@ pub(crate) fn stable_radix_sort_u64_u8(keys: &mut Vec<u64>, tags: &mut Vec<u8>) 
         return;
     }
 
-    let mut keys_buf = vec![0u64; n];
-    let mut tags_buf = vec![0u8; n];
+    // Single pass builds all 8 byte histograms simultaneously (16 KiB total, L1-resident),
+    // eliminating 7 redundant scans over the key array.
+    let mut hists = [[0usize; 256]; 8];
+    let mut chunks = keys.chunks_exact(4);
+    for c in &mut chunks {
+        let k0 = c[0];
+        let k1 = c[1];
+        let k2 = c[2];
+        let k3 = c[3];
+        for (pass, hist) in hists.iter_mut().enumerate() {
+            let shift = (pass as u32) * 8;
+            hist[((k0 >> shift) & 0xFF) as usize] += 1;
+            hist[((k1 >> shift) & 0xFF) as usize] += 1;
+            hist[((k2 >> shift) & 0xFF) as usize] += 1;
+            hist[((k3 >> shift) & 0xFF) as usize] += 1;
+        }
+    }
+    for &k in chunks.remainder() {
+        for (pass, hist) in hists.iter_mut().enumerate() {
+            let shift = (pass as u32) * 8;
+            hist[((k >> shift) & 0xFF) as usize] += 1;
+        }
+    }
 
-    for pass in 0..8u32 {
-        let shift = pass * 8;
-        let mut counts = [0usize; 256];
-        for &k in keys.iter() {
-            counts[((k >> shift) & 0xFF) as usize] += 1;
+    // Check which passes actually need scattering; skip allocation completely if already uniform.
+    let mut active = [false; 8];
+    let mut any_active = false;
+    for (pass, hist) in hists.iter().enumerate() {
+        if !hist.contains(&n) {
+            active[pass] = true;
+            any_active = true;
         }
-        // Skip pass if all keys share the same byte.
-        let mut single_bucket = false;
-        for &c in &counts {
-            if c == n {
-                single_bucket = true;
-                break;
-            }
-        }
-        if single_bucket {
+    }
+    if !any_active {
+        return;
+    }
+
+    if keys_buf.len() < n {
+        keys_buf.resize(n, 0);
+    }
+    if tags_buf.len() < n {
+        tags_buf.resize(n, 0);
+    }
+    let mut swapped = false;
+
+    for (pass, hist) in hists.iter().enumerate() {
+        if !active[pass] {
             continue;
         }
-
+        let shift = (pass as u32) * 8;
         let mut offsets = [0usize; 256];
         let mut sum = 0usize;
-        for b in 0..256 {
-            offsets[b] = sum;
-            sum += counts[b];
+        for (off, &cnt) in offsets.iter_mut().zip(hist.iter()) {
+            *off = sum;
+            sum += cnt;
         }
 
-        for (&k, &t) in keys.iter().zip(tags.iter()) {
+        let (src_k, src_t, dst_k, dst_t): (&[u64], &[u8], &mut [u64], &mut [u8]) = if !swapped {
+            (
+                keys.as_slice(),
+                tags.as_slice(),
+                &mut keys_buf[..n],
+                &mut tags_buf[..n],
+            )
+        } else {
+            (
+                &keys_buf[..n],
+                &tags_buf[..n],
+                keys.as_mut_slice(),
+                tags.as_mut_slice(),
+            )
+        };
+        for (&k, &t) in src_k.iter().zip(src_t.iter()) {
             let bucket = ((k >> shift) & 0xFF) as usize;
             let pos = offsets[bucket];
             offsets[bucket] = pos + 1;
-            keys_buf[pos] = k;
-            tags_buf[pos] = t;
+            dst_k[pos] = k;
+            dst_t[pos] = t;
         }
-        std::mem::swap(keys, &mut keys_buf);
-        std::mem::swap(tags, &mut tags_buf);
+        swapped = !swapped;
     }
+
+    if swapped {
+        std::mem::swap(keys, keys_buf);
+        std::mem::swap(tags, tags_buf);
+        keys.truncate(n);
+        tags.truncate(n);
+    }
+}
+
+/// Stable $O(N)$ 8-bit LSB radix sort on `(keys: Vec<u64>, tags: Vec<u8>)` with
+/// single-pass histogram and automatic skip-pass optimization.
+pub(crate) fn stable_radix_sort_u64_u8(keys: &mut Vec<u64>, tags: &mut Vec<u8>) {
+    let mut keys_buf = Vec::new();
+    let mut tags_buf = Vec::new();
+    stable_radix_sort_u64_u8_with_scratch(keys, tags, &mut keys_buf, &mut tags_buf);
 }
 
 /// 4x-unrolled inner product for equal-length slices, enabling LLVM SIMD

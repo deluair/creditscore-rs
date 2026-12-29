@@ -526,6 +526,167 @@ impl Scorecard {
         self.predict_pd_with_threads(x, 0)
     }
 
+    /// Compute exact PDO scores, rounded integer scores, and calibrated PDs in a single
+    /// cache-hot pass over `x` (3x less memory traffic than calling the three methods separately).
+    pub fn score_all_with_threads(
+        &self,
+        x: &Matrix,
+        n_threads: usize,
+    ) -> Result<(Vec<f64>, Vec<i64>, Vec<f64>)> {
+        let n = x.nrows();
+        let p = x.ncols();
+        if n == 0 || p == 0 {
+            return Err(CreditscoreError::EmptyInput {
+                context: "Scorecard::score_all_with_threads".to_string(),
+            });
+        }
+        if p != self.features.len() {
+            return Err(CreditscoreError::DimensionMismatch {
+                detail: format!(
+                    "feature matrix ncols {p} != scorecard features len {}",
+                    self.features.len()
+                ),
+            });
+        }
+
+        let (fallback_exact, fallback_rounded) = match self.pdo.allocation {
+            PointAllocation::BasePlusAttributes => (0.0, 0i64),
+            PointAllocation::DistributedIntercept => {
+                let share = (self.offset - self.factor * self.intercept) / (p as f64);
+                (share, share.round() as i64)
+            }
+        };
+
+        for f in &self.features {
+            if f.bins.is_empty() || f.cutpoints.len() + 1 != f.bins.len() {
+                return Err(CreditscoreError::InvalidParameter {
+                    name: "features".to_string(),
+                    detail: format!(
+                        "feature `{}` has inconsistent bins ({}) and cutpoints ({})",
+                        f.feature_name,
+                        f.bins.len(),
+                        f.cutpoints.len()
+                    ),
+                });
+            }
+        }
+        let total_bins: usize = self.features.iter().map(|f| f.bins.len()).sum();
+        let mut flat_exact = Vec::with_capacity(total_bins);
+        let mut flat_round = Vec::with_capacity(total_bins);
+        let mut offsets = Vec::with_capacity(p + 1);
+        offsets.push(0usize);
+        for f in &self.features {
+            for b in &f.bins {
+                flat_exact.push(b.exact_points);
+                flat_round.push(b.rounded_points);
+            }
+            offsets.push(flat_exact.len());
+        }
+
+        let data = x.as_slice();
+        let mut scores_exact = vec![0.0_f64; n];
+        let mut scores_rounded = vec![0i64; n];
+        let mut pds = vec![0.0_f64; n];
+        let inv_factor = 1.0 / self.factor;
+        let offset = self.offset;
+        let base_exact = self.base_points_exact;
+        let base_round = self.base_points_rounded;
+
+        let score_chunk = |row_start: usize,
+                           ex_out: &mut [f64],
+                           rd_out: &mut [i64],
+                           pd_out: &mut [f64]|
+         -> Result<()> {
+            for local_i in 0..ex_out.len() {
+                let i = row_start + local_i;
+                let row = &data[i * p..(i + 1) * p];
+                let mut sum = base_exact;
+                let mut comp = 0.0_f64;
+                let mut total_r = base_round;
+                for (j, feat) in self.features.iter().enumerate() {
+                    let v = row[j];
+                    let (pts_e, pts_r) = if v.is_nan() {
+                        if let Some(ref mb) = feat.missing_bin {
+                            (mb.exact_points, mb.rounded_points)
+                        } else if feat.missing_fallback_zero {
+                            (fallback_exact, fallback_rounded)
+                        } else {
+                            return Err(CreditscoreError::UnseenMissingValue {
+                                feature: feat.feature_name.clone(),
+                            });
+                        }
+                    } else if v.is_infinite() {
+                        return Err(CreditscoreError::NonFiniteValue {
+                            context: format!(
+                                "Scorecard::score_all feature `{}` row {i}",
+                                feat.feature_name
+                            ),
+                        });
+                    } else {
+                        let slot = offsets[j] + locate_cutpoint(&feat.cutpoints, v);
+                        (flat_exact[slot], flat_round[slot])
+                    };
+                    let t = sum + pts_e;
+                    if sum.abs() >= pts_e.abs() {
+                        comp += (sum - t) + pts_e;
+                    } else {
+                        comp += (pts_e - t) + sum;
+                    }
+                    sum = t;
+                    total_r += pts_r;
+                }
+                let s = sum + comp;
+                ex_out[local_i] = s;
+                rd_out[local_i] = total_r;
+                pd_out[local_i] = sigmoid((offset - s) * inv_factor);
+            }
+            Ok(())
+        };
+
+        let threads = if n_threads == 0 {
+            thread::available_parallelism()
+                .map(|t| t.get())
+                .unwrap_or(1)
+        } else {
+            n_threads
+        }
+        .max(1);
+
+        if threads <= 1 || n < 4096 {
+            score_chunk(0, &mut scores_exact, &mut scores_rounded, &mut pds)?;
+        } else {
+            let chunk = n.div_ceil(threads);
+            let mut results = Vec::with_capacity(threads);
+            thread::scope(|sc| {
+                let mut handles = Vec::new();
+                let mut row_start = 0usize;
+                for ((ex_c, rd_c), pd_c) in scores_exact
+                    .chunks_mut(chunk)
+                    .zip(scores_rounded.chunks_mut(chunk))
+                    .zip(pds.chunks_mut(chunk))
+                {
+                    let cur = row_start;
+                    row_start += ex_c.len();
+                    handles.push(sc.spawn(move || score_chunk(cur, ex_c, rd_c, pd_c)));
+                }
+                for h in handles {
+                    match h.join() {
+                        Ok(r) => results.push(r),
+                        Err(_) => results.push(Err(CreditscoreError::InvalidParameter {
+                            name: "n_threads".to_string(),
+                            detail: "worker thread panicked in score_all_with_threads".to_string(),
+                        })),
+                    }
+                }
+            });
+            for r in results {
+                r?;
+            }
+        }
+
+        Ok((scores_exact, scores_rounded, pds))
+    }
+
     /// Predict calibrated default probabilities directly from raw feature matrix `x` using `n_threads`.
     pub fn predict_pd_with_threads(&self, x: &Matrix, n_threads: usize) -> Result<Vec<f64>> {
         let mut scores = self.score_exact_with_threads(x, n_threads)?;

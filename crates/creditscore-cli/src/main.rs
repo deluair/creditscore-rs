@@ -467,18 +467,12 @@ fn run_pipeline(
         .map_err(|e| e.to_string())?;
     let logistic_ms = t0.elapsed().as_secs_f64() * 1_000.0;
 
-    // 4. PDO scorecard construction & scoring.
+    // 4. PDO scorecard construction & single-pass fused scoring.
     let t0 = Instant::now();
     let scorecard = Scorecard::from_binning_and_logistic(binnings.clone(), logistic_fit, pdo_cfg)
         .map_err(|e| e.to_string())?;
-    let scores_exact = scorecard
-        .score_exact_with_threads(&dataset.features, threads_used)
-        .map_err(|e| e.to_string())?;
-    let scores_rounded = scorecard
-        .score_rounded_with_threads(&dataset.features, threads_used)
-        .map_err(|e| e.to_string())?;
-    let pds = scorecard
-        .predict_pd_with_threads(&dataset.features, threads_used)
+    let (scores_exact, scores_rounded, pds) = scorecard
+        .score_all_with_threads(&dataset.features, threads_used)
         .map_err(|e| e.to_string())?;
     let scoring_ms = t0.elapsed().as_secs_f64() * 1_000.0;
 
@@ -1383,6 +1377,26 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         .fold(f64::NEG_INFINITY, f64::max);
     let mean_ms = run_times_ms.iter().sum::<f64>() / (run_times_ms.len() as f64);
 
+    // Measure 1-thread vs N-thread scaling on the exact same dataset & run count.
+    let threads_n = last_out.threads_used;
+    let threads_1_ms = if threads_n == 1 {
+        median_ms
+    } else {
+        let mut cfg_1t = cfg.clone();
+        cfg_1t.threads = 1;
+        let mut runs_1t = Vec::with_capacity(cfg.runs);
+        for _ in 0..cfg.runs {
+            let out_1t = run_pipeline(&dataset, expected_ds.as_ref(), &cfg_1t)?;
+            runs_1t.push(out_1t.timings.total_ms);
+        }
+        median_f64(&runs_1t)
+    };
+    let scaling_speedup = if median_ms > 0.0 {
+        threads_1_ms / median_ms
+    } else {
+        1.0
+    };
+
     let total_iv_sum: f64 = last_out.binnings.iter().map(|b| b.total_iv).sum();
     let n_obs = dataset.n_obs();
     let n_bads: usize = dataset.targets.iter().map(|&y| usize::from(y == 1)).sum();
@@ -1409,16 +1423,24 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             "observed_default_rate".into(),
             JsonValue::Float((n_bads as f64) / (n_obs as f64)),
         ),
-        (
-            "threads".into(),
-            JsonValue::UInt(last_out.threads_used as u64),
-        ),
+        ("threads".into(), JsonValue::UInt(threads_n as u64)),
         ("runs".into(), JsonValue::UInt(cfg.runs as u64)),
         (
             "bootstrap_reps".into(),
             JsonValue::UInt(cfg.bootstrap_reps as u64),
         ),
         ("median_ms".into(), JsonValue::Float(median_ms)),
+        ("scale_ms_median".into(), JsonValue::Float(median_ms)),
+        (
+            "threads_scaling".into(),
+            JsonValue::Object(vec![
+                ("threads_1".into(), JsonValue::UInt(1)),
+                ("threads_1_ms".into(), JsonValue::Float(threads_1_ms)),
+                ("threads_n".into(), JsonValue::UInt(threads_n as u64)),
+                ("threads_n_ms".into(), JsonValue::Float(median_ms)),
+                ("speedup_x".into(), JsonValue::Float(scaling_speedup)),
+            ]),
+        ),
         ("min_ms".into(), JsonValue::Float(min_ms)),
         ("max_ms".into(), JsonValue::Float(max_ms)),
         ("mean_ms".into(), JsonValue::Float(mean_ms)),

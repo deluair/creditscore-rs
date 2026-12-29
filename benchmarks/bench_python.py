@@ -1289,6 +1289,7 @@ def run_bench_mode(
         "peak_rss_mb": peak_rss_mb(),
     }
 
+    results["scale_ms_median"] = float(results["scale"]["median_ms"])
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     return results
@@ -1331,6 +1332,7 @@ def main() -> None:
             "output": str(args.output),
             "parity_median_ms": res["parity"]["median_ms"],
             "scale_median_ms": res["scale"]["median_ms"],
+            "scale_ms_median": res["scale_ms_median"],
             "scale_peak_rss_mb": res["scale"]["peak_rss_mb"],
             "parity_auroc": res["parity"]["estimates"]["auroc"],
             "scale_auroc": res["scale"]["estimates"]["auroc"],

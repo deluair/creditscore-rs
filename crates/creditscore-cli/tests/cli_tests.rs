@@ -248,6 +248,10 @@ fn cli_bench_runs_cold_and_warm_timings() {
     let file_text = fs::read_to_string(&out_json).unwrap();
     assert!(file_text.contains("\"command\": \"bench\""));
     assert!(file_text.contains("\"median_ms\":"));
+    assert!(file_text.contains("\"scale_ms_median\":"));
+    assert!(file_text.contains("\"threads_scaling\":"));
+    assert!(file_text.contains("\"threads_1_ms\":"));
+    assert!(file_text.contains("\"threads_n_ms\":"));
     assert!(file_text.contains("\"cold_end_to_end_ms\":"));
     assert!(file_text.contains("\"stage_medians_ms\":"));
     assert!(file_text.contains("\"estimates\":"));
